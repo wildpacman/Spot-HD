@@ -1,0 +1,16 @@
+# Ignore original 1994 game files at repository root
+/*
+!.gitignore
+!recomp/
+
+# Ignore build outputs, binaries, test captures, and Python cache
+recomp/build/
+recomp/test_frames/
+*.exe
+*.dll
+*.o
+*.obj
+*.bmp
+*.log
+__pycache__/
+*.pyc

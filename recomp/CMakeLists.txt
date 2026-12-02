@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.16)
+project(coolspot C)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+find_package(SDL2 REQUIRED)
+
+file(GLOB RECOMP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/*.c")
+set(RUNTIME_SOURCES
+    src/runtime/main.c
+    src/runtime/dos_bios.c
+    src/runtime/opl2.c
+    src/runtime/audio.c
+    src/runtime/video.c
+    src/runtime/input.c
+)
+
+add_executable(coolspot ${RUNTIME_SOURCES} ${RECOMP_SOURCES})
+target_include_directories(coolspot PRIVATE ${SDL2_INCLUDE_DIRS} src/runtime src/recomp)
+target_link_libraries(coolspot PRIVATE ${SDL2_LIBRARIES} m)
+
+if(MINGW)
+    target_link_options(coolspot PRIVATE -static-libgcc)
+endif()
