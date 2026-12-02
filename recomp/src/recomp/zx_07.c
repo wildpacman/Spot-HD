@@ -1,6 +1,7 @@
 /* Auto-generated static recompilation of ZX.BUM (chunk 07) */
 #include "recomp.h"
 #include "../runtime/video.h"
+#include "../runtime/scene.h"
 
 uint16_t zx_chunk_07(CpuState *c, uint16_t ip) {
     switch (ip) {
@@ -954,6 +955,7 @@ L_9a4a:
 L_9a4d:
     return pop16(c);
 L_9a4e:
+    scene_on_sprite_clear();
     c->es = (uint16_t)(mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x71c))));
     { uint16_t _res = alu_xor16(c, c->di, c->di); c->di = (uint16_t)(_res); }
     mem_w16(c, SEG_OFF(c->cs, (uint16_t)(0x421f)), c->di);
@@ -972,6 +974,7 @@ L_9a70:
     if ((c->zf)) { goto L_9a7f; }
     { uint16_t _res = alu_xor16(c, c->ax, 0x8000U); c->ax = (uint16_t)(_res); }
 L_9a7f:
+    scene_on_sprite_push(c, 0);
     push16(c, c->es);
     push16(c, (uint16_t)(c->bx));
     push16(c, (uint16_t)(c->di));
@@ -1004,6 +1007,7 @@ L_9ab5:
     if ((c->zf)) { goto L_9ac4; }
     { uint16_t _res = alu_xor16(c, c->ax, 0x8000U); c->ax = (uint16_t)(_res); }
 L_9ac4:
+    scene_on_sprite_push(c, 1);
     push16(c, c->es);
     push16(c, (uint16_t)(c->bx));
     push16(c, (uint16_t)(c->di));

@@ -23,6 +23,9 @@ void video_attr_out(uint8_t val);
 uint8_t video_vblank_status(CpuState *c);
 void video_pump(CpuState *c);
 
+void video_on_logic_tick(int elapsed_ticks);
+void video_on_logic_wait_exit(int interp_allowed);
+uint16_t video_get_crtc_start(void);
 uint64_t video_get_frame_count(void);
 
 #endif

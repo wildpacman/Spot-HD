@@ -2,6 +2,7 @@
 #include "dos_bios.h"
 #include "config.h"
 #include "gl_renderer.h"
+#include "scene.h"
 #include "video.h"
 #include "audio.h"
 #include "input.h"
@@ -86,6 +87,10 @@ static void print_usage(void) {
     printf("  --aspect <mode>      Aspect mode: crop43, 43, crop11, stretch\n");
     printf("  --integer-scale      Snap viewport to integer pixel multiples\n");
     printf("  --no-gl              Disable OpenGL 3.3 shaders and use SDL2 renderer\n");
+    printf("  --no-vsync           Disable vertical sync\n");
+    printf("  --fps <N>            Target display FPS: 0=Auto/VSync, or 30..240\n");
+    printf("  --no-interp          Disable sub-frame motion interpolation (23.3 Hz original)\n");
+    printf("  --interp             Enable sub-frame motion interpolation (default)\n");
     printf("  --show-fps           Show top-right FPS & video mode HUD\n");
     printf("  --mute               Disable audio output\n");
     printf("  --master-vol <0-100> Set master audio volume\n");
@@ -93,6 +98,7 @@ static void print_usage(void) {
     printf("  --sfx-vol <0-100>    Set SFX volume\n");
     printf("  --audio-mode <mode>  Audio mode: stereo, mono, classic\n");
     printf("  --smoke-test <N>     Run N frames headless with scripted input and exit\n");
+    printf("  --verify-scene       Verify pixel parity of scene renderer during smoke test\n");
     printf("  --dump-bmp <prefix>  Save key 320x200 BMP frames during smoke test\n");
     printf("  --test-shaders       Verify OpenGL 3.3 context & all GLSL shaders and exit\n");
     printf("  --test-audio         Verify YM3812, 8-voice SFX & WAV remaster pipeline and exit\n");
@@ -103,6 +109,7 @@ static void print_usage(void) {
     printf("  F2                   Cycle video filter (Nearest / Sharp Bilinear / xBRZ HD / CRT)\n");
     printf("  F3                   Cycle aspect ratio (4:3 Crop / 4:3 Full / 1:1 Crop / Stretch)\n");
     printf("  F4                   Toggle integer scaling\n");
+    printf("  [ / ]                Toggle interpolation / Cycle display FPS limit (Auto/60/120/144/240)\n");
     printf("  F6                   Cycle audio mode (Remaster Stereo / Remaster Mono / Classic AdLib)\n");
     printf("  F7                   Toggle FPS counter overlay\n");
     printf("  F8                   Toggle mute\n");
@@ -117,6 +124,7 @@ int main(int argc, char **argv) {
     const char *config_path = "coolspot.ini";
     int mrpink = 0;
     int smoke_frames = 0;
+    int verify_scene = 0;
     const char *dump_prefix = NULL;
 
     /* Pre-scan for --help, --test-shaders, and --config */
@@ -174,6 +182,18 @@ int main(int argc, char **argv) {
             cfg.integer_scale = 1;
         } else if (strcmp(argv[i], "--no-gl") == 0) {
             cfg.use_opengl = 0;
+        } else if (strcmp(argv[i], "--no-vsync") == 0) {
+            cfg.vsync = 0;
+        } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
+            int f = atoi(argv[++i]);
+            if (f <= 0) f = 0;
+            else if (f < 30) f = 30;
+            else if (f > 240) f = 240;
+            cfg.target_fps = f;
+        } else if (strcmp(argv[i], "--no-interp") == 0) {
+            cfg.interpolation = 0;
+        } else if (strcmp(argv[i], "--interp") == 0) {
+            cfg.interpolation = 1;
         } else if (strcmp(argv[i], "--show-fps") == 0) {
             cfg.show_fps = 1;
         } else if (strcmp(argv[i], "--mute") == 0) {
@@ -206,6 +226,8 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--smoke-test") == 0 && i + 1 < argc) {
             smoke_frames = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--verify-scene") == 0) {
+            verify_scene = 1;
         } else if (strcmp(argv[i], "--dump-bmp") == 0 && i + 1 < argc) {
             dump_prefix = argv[++i];
         }
@@ -266,18 +288,26 @@ int main(int argc, char **argv) {
     cpu.intf = 1;
 
     dos_init(data_dir);
+    scene_init(verify_scene);
     video_init(&cfg, smoke_frames, dump_prefix);
     audio_init(&cfg, data_dir, smoke_frames > 0);
     input_init(smoke_frames > 0);
 
     zx_run(&cpu, 0x0100);
 
+    int verify_failed = 0;
     if (smoke_frames > 0) {
         printf("SMOKE_TEST_DONE frames=%llu fault_ip=0x%04X opl_writes=%llu voc_plays=%llu\n",
                (unsigned long long)video_get_frame_count(),
                cpu.fault_ip,
                (unsigned long long)audio_get_opl_writes(),
                (unsigned long long)audio_get_voc_plays());
+        if (verify_scene) {
+            scene_print_verify_report();
+            if (!scene_verify_ok()) {
+                verify_failed = 1;
+            }
+        }
     } else {
         if (cfg.dirty || !had_config_file) {
             config_save(&cfg, config_path);
@@ -306,7 +336,7 @@ int main(int argc, char **argv) {
     dos_shutdown();
     if (smoke_frames <= 0) SDL_Quit();
 
-    int rc = cpu.fault_ip ? 2 : cpu.exit_code;
+    int rc = cpu.fault_ip ? 2 : (verify_failed ? 3 : cpu.exit_code);
     free(cpu.mem);
     return rc;
 }

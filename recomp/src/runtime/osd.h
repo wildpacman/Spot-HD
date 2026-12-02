@@ -9,7 +9,8 @@
 void osd_init(void);
 void osd_notify(const char *fmt, ...);
 void osd_update(double dt_sec, double fps, int show_fps,
-                const char *filter_name, const char *aspect_name, int integer_scale);
+                const char *filter_name, const char *aspect_name,
+                int integer_scale, int interp_active);
 
 int osd_is_visible(void);
 int osd_consume_dirty(void);

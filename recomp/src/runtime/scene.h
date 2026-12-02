@@ -1,0 +1,95 @@
+#ifndef COOLSPOT_SCENE_H
+#define COOLSPOT_SCENE_H
+
+#include "cpu.h"
+#include <stdint.h>
+
+#define SCENE_VP_W 288
+#define SCENE_VP_H 160
+#define SCENE_MAX_SPRITES 256
+
+typedef enum SceneMode {
+    SCENE_MODE_NONE = 0,
+    SCENE_MODE_LEVEL = 1,
+    SCENE_MODE_BONUS = 2
+} SceneMode;
+
+typedef struct SceneSprite {
+    uint32_t entity_key;
+    uint16_t handler;
+    uint16_t frame_flags;
+    uint8_t  pal_off;
+    uint8_t  queue_id;
+    int16_t  world_x;
+    int16_t  world_y;
+} SceneSprite;
+
+typedef struct ScenePlayer {
+    uint8_t  pos_valid;   /* world position captured (even while blinking/hidden) */
+    uint8_t  visible;
+    uint8_t  hflip;
+    uint16_t frame;
+    int16_t  world_x;
+    int16_t  world_y;
+} ScenePlayer;
+
+typedef struct SceneSnapshot {
+    int         valid;
+    SceneMode   mode;
+    uint16_t    level_id;
+    uint16_t    theme;
+
+    uint16_t    map_seg;
+    uint16_t    blk_seg;
+    uint16_t    map_stride;
+    uint16_t    map_rows;
+
+    uint16_t    pmap_seg;
+    uint16_t    pblk_seg;
+    uint16_t    pmap_stride;
+    uint16_t    pmap_rows;
+
+    int16_t     cam_x;
+    int16_t     cam_y;
+    int16_t     px_cam_x;
+    int16_t     px_cam_y;
+    uint16_t    vga_x;
+    uint16_t    vga_y;
+
+    uint16_t    grad_start_col;
+    uint16_t    grad_band_h;
+    uint16_t    bonus_flag;
+    uint8_t     solid_bg_col;
+
+    ScenePlayer player;
+    int         sprite_count;
+    SceneSprite sprites[SCENE_MAX_SPRITES];
+} SceneSnapshot;
+
+void scene_init(int verify_mode);
+
+/* Hooks called from recompiled ZX.BUM */
+void scene_on_sprite_clear(void);
+void scene_on_sprite_push(const CpuState *c, uint8_t queue_id);
+void scene_on_gameplay_wait_enter(CpuState *c, SceneMode mode);
+void scene_on_gameplay_wait_exit(void);
+
+/* Query & rendering API */
+int  scene_is_in_gameplay_wait(void);
+int  scene_can_interpolate(void);
+
+void scene_render_viewport(const CpuState *c,
+                           const SceneSnapshot *prev,
+                           const SceneSnapshot *curr,
+                           double alpha,
+                           uint8_t *dst, int vp_w, int vp_h);
+
+int  scene_compose_rgba(const CpuState *c, double alpha,
+                        const uint8_t pal[256][3],
+                        uint32_t *out_rgba, int fb_w, int fb_h);
+
+/* Self-check diagnostics for --verify-scene */
+void scene_print_verify_report(void);
+int  scene_verify_ok(void);
+
+#endif

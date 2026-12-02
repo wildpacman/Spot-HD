@@ -201,7 +201,8 @@ void osd_notify(const char *fmt, ...) {
 }
 
 void osd_update(double dt_sec, double fps, int show_fps,
-                const char *filter_name, const char *aspect_name, int integer_scale) {
+                const char *filter_name, const char *aspect_name,
+                int integer_scale, int interp_active) {
     if (dt_sec < 0.0) dt_sec = 0.0;
     if (dt_sec > 0.25) dt_sec = 0.25;
 
@@ -227,13 +228,13 @@ void osd_update(double dt_sec, double fps, int show_fps,
     char next_fps[128] = "";
     if (show_fps) {
         int fps_i = (int)(fps + 0.5);
-        if (integer_scale) {
-            snprintf(next_fps, sizeof(next_fps), "%d FPS | %s | %s [INT]",
-                     fps_i, filter_name ? filter_name : "", aspect_name ? aspect_name : "");
-        } else {
-            snprintf(next_fps, sizeof(next_fps), "%d FPS | %s | %s",
-                     fps_i, filter_name ? filter_name : "", aspect_name ? aspect_name : "");
-        }
+        const char *interp_tag = interp_active ? " [INTERP]" : "";
+        const char *int_tag = integer_scale ? " [INT]" : "";
+        snprintf(next_fps, sizeof(next_fps), "%d FPS%s | %s | %s%s",
+                 fps_i, interp_tag,
+                 filter_name ? filter_name : "",
+                 aspect_name ? aspect_name : "",
+                 int_tag);
     }
     if (strcmp(next_fps, g_fps_line) != 0) {
         snprintf(g_fps_line, sizeof(g_fps_line), "%s", next_fps);

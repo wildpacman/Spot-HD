@@ -602,6 +602,7 @@ def generate_module(name, insns, targets, max_chunk_insns=900):
         ]
         if name == "zx":
             out.append('#include "../runtime/video.h"')
+            out.append('#include "../runtime/scene.h"')
         out += [
             "",
             f"uint16_t {func_name}(CpuState *c, uint16_t ip) {{",
@@ -612,10 +613,22 @@ def generate_module(name, insns, targets, max_chunk_insns=900):
         out.append(f"        default: c->running = 0; c->fault_ip = ip; return 0;")
         out.append("    }")
 
+        zx_scene_hooks = {
+            0x0557: "scene_on_gameplay_wait_enter(c, SCENE_MODE_LEVEL);",
+            0x055d: "scene_on_gameplay_wait_exit();",
+            0x9a4e: "scene_on_sprite_clear();",
+            0x9a7f: "scene_on_sprite_push(c, 0);",
+            0x9ac4: "scene_on_sprite_push(c, 1);",
+            0x9f4a: "scene_on_gameplay_wait_enter(c, SCENE_MODE_BONUS);",
+            0x9f50: "scene_on_gameplay_wait_exit();",
+        }
+
         for pos, pc in enumerate(chunk_pcs):
             ins = insns[pc]
             if pc in chunk_label_set:
                 out.append(f"L_{pc:04x}:")
+            if name == "zx" and pc in zx_scene_hooks:
+                out.append(f"    {zx_scene_hooks[pc]}")
             stmts = emit_insn(ins, c_start, c_end, name, chunk_label_set)
             for s in stmts:
                 out.append(f"    {s}")

@@ -1,0 +1,788 @@
+#include "scene.h"
+#include "video.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static SceneSnapshot g_prev;
+static SceneSnapshot g_curr;
+/* Snapshot two logic frames back: used to bridge objects that blink
+ * (drawn only every other logic frame, e.g. post-hit invulnerability). */
+static SceneSnapshot g_prev2;
+
+static SceneSprite   g_stage_sprites[SCENE_MAX_SPRITES];
+static int           g_stage_count = 0;
+
+static int           g_in_wait = 0;
+static int           g_wait_allow_interp = 0;
+static int           g_verify_mode = 0;
+
+static uint64_t      g_verify_frames = 0;
+static uint64_t      g_verify_mismatch_frames = 0;
+static uint64_t      g_verify_mismatch_pixels = 0;
+static uint64_t      g_verify_mid_candidates = 0;
+static uint64_t      g_verify_mid_distinct = 0;
+static int           g_verify_logs = 0;
+
+static int16_t round_lerp_i16(int16_t a, int16_t b, double alpha) {
+    if (a == b) return b;
+    double v = (double)a + ((double)b - (double)a) * alpha;
+    return (int16_t)llround(v);
+}
+
+static int16_t wrap_lerp_i16(int16_t a, int16_t b, int wrap, double alpha) {
+    if (a == b) return b;
+    if (wrap <= 0) return b;
+    int ia = (int)(uint16_t)a % wrap;
+    int ib = (int)(uint16_t)b % wrap;
+    if (ia < 0) ia += wrap;
+    if (ib < 0) ib += wrap;
+    int d = ib - ia;
+    if (d > wrap / 2) d -= wrap;
+    if (d < -wrap / 2) d += wrap;
+    if (abs(d) > 64) return b;
+    int r = (int)llround((double)ia + (double)d * alpha);
+    r %= wrap;
+    if (r < 0) r += wrap;
+    return (int16_t)r;
+}
+
+static int32_t floor_div16(int32_t v) {
+    return (v >= 0) ? (v >> 4) : -(((-v) + 15) >> 4);
+}
+
+static int32_t abs_i32(int32_t v) {
+    return (v < 0) ? -v : v;
+}
+
+static int snapshots_continuous(const SceneSnapshot *p, const SceneSnapshot *c) {
+    if (!p->valid || !c->valid) return 0;
+    if (p->mode != c->mode) return 0;
+    if (p->level_id != c->level_id) return 0;
+    if (p->map_seg != c->map_seg || p->blk_seg != c->blk_seg) return 0;
+    if (p->pmap_seg != c->pmap_seg || p->pblk_seg != c->pblk_seg) return 0;
+    if (abs_i32((int32_t)c->cam_x - (int32_t)p->cam_x) > 64) return 0;
+    if (abs_i32((int32_t)c->cam_y - (int32_t)p->cam_y) > 64) return 0;
+    return 1;
+}
+
+void scene_init(int verify_mode) {
+    memset(&g_prev, 0, sizeof(g_prev));
+    memset(&g_curr, 0, sizeof(g_curr));
+    memset(&g_prev2, 0, sizeof(g_prev2));
+    memset(g_stage_sprites, 0, sizeof(g_stage_sprites));
+    g_stage_count = 0;
+    g_in_wait = 0;
+    g_wait_allow_interp = 0;
+    g_verify_mode = verify_mode ? 1 : 0;
+
+    g_verify_frames = 0;
+    g_verify_mismatch_frames = 0;
+    g_verify_mismatch_pixels = 0;
+    g_verify_mid_candidates = 0;
+    g_verify_mid_distinct = 0;
+    g_verify_logs = 0;
+}
+
+void scene_on_sprite_clear(void) {
+    g_stage_count = 0;
+}
+
+void scene_on_sprite_push(const CpuState *c, uint8_t queue_id) {
+    if (!c || g_stage_count >= SCENE_MAX_SPRITES) return;
+
+    uint16_t raw = c->ax;
+
+    uint16_t pal_seg = mem_r16(c, SEG_OFF(ZX_SEG, 0x0720U));
+    uint8_t  pal_off = mem_r8(c, SEG_OFF(pal_seg, (uint16_t)(raw & 0x07FFU)));
+    int16_t  wx      = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x02EAU));
+    int16_t  wy      = (int16_t)(mem_r16(c, SEG_OFF(ZX_SEG, 0x02ECU)) + 1U);
+    uint16_t handler = mem_r16(c, SEG_OFF(c->es, (uint16_t)(c->bp + 0x06U)));
+
+    uint32_t prefix = ((uint32_t)queue_id << 24) | ((uint32_t)c->bp << 8);
+    uint32_t sub_idx = 0;
+    for (int i = 0; i < g_stage_count; i++) {
+        if ((g_stage_sprites[i].entity_key & 0xFFFFFF00U) == prefix) {
+            sub_idx++;
+        }
+    }
+
+    SceneSprite *sp = &g_stage_sprites[g_stage_count++];
+    sp->entity_key  = prefix | (sub_idx & 0xFFU);
+    sp->handler     = handler;
+    sp->frame_flags = raw;
+    sp->pal_off     = pal_off;
+    sp->queue_id    = queue_id;
+    sp->world_x     = wx;
+    sp->world_y     = wy;
+}
+
+static void capture_player(const CpuState *c, SceneMode mode, int16_t cam_y, ScenePlayer *out) {
+    memset(out, 0, sizeof(*out));
+    uint16_t obj_seg = mem_r16(c, SEG_OFF(ZX_SEG, 0x0718U));
+    uint16_t p_bp    = mem_r16(c, SEG_OFF(ZX_SEG, 0x41DFU));
+    if (obj_seg == 0) return;
+
+    int hidden = 0;
+    if (mode == SCENE_MODE_LEVEL) {
+        /* +0x46 is the post-hit invulnerability countdown (set to 0x28 on damage);
+         * the game skips drawing Spot on odd values -> blinking. The position is
+         * still valid while hidden, so keep capturing it: otherwise interpolation
+         * of the player is lost for the whole blink period (visible judder). */
+        hidden = (mem_r16(c, SEG_OFF(obj_seg, (uint16_t)(p_bp + 0x46U))) & 1U) != 0;
+        int16_t wx     = (int16_t)mem_r16(c, SEG_OFF(obj_seg, (uint16_t)(p_bp + 0x0EU)));
+        int16_t scr_y  = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0DAAU));
+        int16_t y_off  = (int16_t)mem_r16(c, SEG_OFF(obj_seg, (uint16_t)(p_bp + 0x1CU)));
+        out->world_x   = wx;
+        out->world_y   = (int16_t)(cam_y + scr_y + y_off);
+    } else if (mode == SCENE_MODE_BONUS) {
+        int16_t wx    = (int16_t)mem_r16(c, SEG_OFF(obj_seg, (uint16_t)(p_bp + 0x0EU)));
+        int16_t wy    = (int16_t)mem_r16(c, SEG_OFF(obj_seg, (uint16_t)(p_bp + 0x10U)));
+        int16_t y_off = (int16_t)mem_r16(c, SEG_OFF(obj_seg, (uint16_t)(p_bp + 0x1CU)));
+        out->world_x  = wx;
+        out->world_y  = (int16_t)(wy + y_off);
+    } else {
+        return;
+    }
+
+    uint16_t raw = mem_r16(c, SEG_OFF(ZX_SEG, 0x4233U));
+    out->pos_valid = 1;
+    out->visible = hidden ? 0 : 1;
+    out->hflip   = (raw & 0x8000U) ? 1 : 0;
+    out->frame   = raw & 0x1FFFU;
+}
+
+static void render_parallax(const CpuState *c, const SceneSnapshot *curr,
+                            int16_t px_x, int16_t px_y,
+                            uint8_t *dst, int vp_w, int vp_h) {
+    if ((int16_t)curr->theme >= 7) {
+        memset(dst, 0x40, (size_t)vp_w * (size_t)vp_h);
+        return;
+    }
+    if (curr->pmap_seg == 0) {
+        memset(dst, 0x00, (size_t)vp_w * (size_t)vp_h);
+        return;
+    }
+
+    int32_t tx0 = floor_div16(px_x);
+    int32_t tx1 = floor_div16(px_x + vp_w - 1);
+    int32_t ty0 = floor_div16(px_y);
+    int32_t ty1 = floor_div16(px_y + vp_h - 1);
+    int32_t stride_bytes = (int32_t)curr->pmap_stride;
+
+    for (int32_t ty = ty0; ty <= ty1; ty++) {
+        int32_t sy = ty * 16 - (int32_t)px_y;
+        int32_t r0 = (sy < 0) ? -sy : 0;
+        int32_t r1 = (sy + 16 > vp_h) ? (vp_h - sy) : 16;
+        if (r0 >= r1) continue;
+
+        for (int32_t tx = tx0; tx <= tx1; tx++) {
+            int32_t sx = tx * 16 - (int32_t)px_x;
+            int32_t c0 = (sx < 0) ? -sx : 0;
+            int32_t c1 = (sx + 16 > vp_w) ? (vp_w - sx) : 16;
+            if (c0 >= c1) continue;
+
+            uint16_t map_off = (uint16_t)(ty * stride_bytes + tx * 2);
+            uint16_t raw_tid = mem_r16(c, SEG_OFF(curr->pmap_seg, map_off));
+            uint16_t tile_off = (uint16_t)(((raw_tid & 0x00FFU) << 8) | ((raw_tid >> 8) & 0x00FFU));
+            uint32_t base = SEG_OFF(curr->pblk_seg, tile_off);
+
+            for (int32_t r = r0; r < r1; r++) {
+                uint8_t *out_row = &dst[(sy + r) * vp_w + sx];
+                uint32_t src_row = base + (uint32_t)(r * 16);
+                for (int32_t col = c0; col < c1; col++) {
+                    out_row[col] = mem_r8(c, src_row + (uint32_t)col);
+                }
+            }
+        }
+    }
+}
+
+static void render_bonus_gradient(const SceneSnapshot *curr, uint8_t *dst, int vp_w, int vp_h) {
+    uint16_t ax = (uint16_t)(curr->bonus_flag + 1U);
+    if (ax == 0) {
+        memset(dst, curr->solid_bg_col, (size_t)vp_w * (size_t)vp_h);
+        return;
+    }
+
+    uint8_t col = (uint8_t)curr->grad_start_col;
+    uint16_t band = curr->grad_band_h;
+    int y = 0;
+
+    while (y < vp_h) {
+        if (band != 0) {
+            for (uint16_t k = 0; k < band && y < vp_h; k++, y++) {
+                memset(&dst[y * vp_w], col, (size_t)vp_w);
+            }
+            if (y >= vp_h) break;
+            col = (uint8_t)(col + 1U);
+            memset(&dst[y * vp_w], col, (size_t)vp_w);
+            y++;
+            if (y >= vp_h) break;
+            col = (uint8_t)(col - 1U);
+        }
+        memset(&dst[y * vp_w], col, (size_t)vp_w);
+        col = (uint8_t)(col + 1U);
+        y++;
+    }
+}
+
+static void draw_tile16(const CpuState *c, uint16_t blk_seg, uint16_t entry,
+                        int32_t sx, int32_t sy,
+                        uint8_t *dst, int vp_w, int vp_h) {
+    uint16_t tile_id = entry & 0x03FFU;
+    uint16_t tbl_off = (uint16_t)(tile_id * 8U);
+    int16_t  flags   = (int16_t)mem_r16(c, SEG_OFF(blk_seg, tbl_off));
+    uint16_t si      = mem_r16(c, SEG_OFF(blk_seg, (uint16_t)(tbl_off + 2U)));
+    uint16_t seg_rel = mem_r16(c, SEG_OFF(blk_seg, (uint16_t)(tbl_off + 4U)));
+    uint16_t rmask   = mem_r16(c, SEG_OFF(blk_seg, (uint16_t)(tbl_off + 6U)));
+    uint16_t ds      = (uint16_t)(blk_seg + seg_rel);
+
+    int hflip = (entry & 0x2000U) != 0;
+    int vflip = (entry & 0x1000U) != 0;
+
+    if (flags <= 0) {
+        /* Opaque 16x16 tile: rmask bit=1 -> 2-byte solid/pattern row, bit=0 -> 16 raw bytes */
+        for (int r = 0; r < 16; r++) {
+            int32_t dy = sy + (vflip ? (15 - r) : r);
+            int row_vis = (dy >= 0 && dy < vp_h);
+            uint8_t *out_row = row_vis ? &dst[dy * vp_w] : NULL;
+            uint16_t bit = (rmask & 0x8000U);
+            rmask = (uint16_t)(rmask << 1);
+
+            if (bit) {
+                uint8_t b0 = mem_r8(c, SEG_OFF(ds, si));
+                uint8_t b1 = mem_r8(c, SEG_OFF(ds, (uint16_t)(si + 1U)));
+                si = (uint16_t)(si + 2U);
+                if (row_vis) {
+                    for (int col = 0; col < 16; col++) {
+                        int32_t dx = sx + (hflip ? (15 - col) : col);
+                        if (dx >= 0 && dx < vp_w) {
+                            out_row[dx] = (col & 1) ? b1 : b0;
+                        }
+                    }
+                }
+            } else {
+                if (row_vis) {
+                    for (int col = 0; col < 16; col++) {
+                        int32_t dx = sx + (hflip ? (15 - col) : col);
+                        if (dx >= 0 && dx < vp_w) {
+                            out_row[dx] = mem_r8(c, SEG_OFF(ds, (uint16_t)(si + (uint16_t)col)));
+                        }
+                    }
+                }
+                si = (uint16_t)(si + 16U);
+            }
+        }
+    } else {
+        /* Transparent 16x16 tile: rmask bit=1 -> 16 raw opaque bytes, bit=0 -> 16-bit pixel mask + packed bytes */
+        for (int r = 0; r < 16; r++) {
+            int32_t dy = sy + (vflip ? (15 - r) : r);
+            int row_vis = (dy >= 0 && dy < vp_h);
+            uint8_t *out_row = row_vis ? &dst[dy * vp_w] : NULL;
+            uint16_t bit = (rmask & 0x8000U);
+            rmask = (uint16_t)(rmask << 1);
+
+            if (bit) {
+                if (row_vis) {
+                    for (int col = 0; col < 16; col++) {
+                        int32_t dx = sx + (hflip ? (15 - col) : col);
+                        if (dx >= 0 && dx < vp_w) {
+                            out_row[dx] = mem_r8(c, SEG_OFF(ds, (uint16_t)(si + (uint16_t)col)));
+                        }
+                    }
+                }
+                si = (uint16_t)(si + 16U);
+            } else {
+                uint16_t pmask = mem_r16(c, SEG_OFF(ds, si));
+                si = (uint16_t)(si + 2U);
+                for (int col = 0; col < 16; col++) {
+                    if (pmask & 0x8000U) {
+                        uint8_t px = mem_r8(c, SEG_OFF(ds, si));
+                        si = (uint16_t)(si + 1U);
+                        if (row_vis) {
+                            int32_t dx = sx + (hflip ? (15 - col) : col);
+                            if (dx >= 0 && dx < vp_w) {
+                                out_row[dx] = px;
+                            }
+                        }
+                    }
+                    pmask = (uint16_t)(pmask << 1);
+                }
+            }
+        }
+    }
+}
+
+static void render_tilemap_pass(const CpuState *c, const SceneSnapshot *curr,
+                                int16_t cam_x, int16_t cam_y, uint16_t prio_mask,
+                                uint8_t *dst, int vp_w, int vp_h) {
+    if (curr->map_seg == 0 || curr->blk_seg == 0) return;
+
+    int32_t tx0 = floor_div16(cam_x);
+    int32_t tx1 = floor_div16(cam_x + vp_w - 1);
+    int32_t ty0 = floor_div16(cam_y);
+    int32_t ty1 = floor_div16(cam_y + vp_h - 1);
+    int32_t stride_bytes = (int32_t)curr->map_stride;
+
+    for (int32_t ty = ty0; ty <= ty1; ty++) {
+        if (ty < 0 || ty >= (int32_t)curr->map_rows) continue;
+        int32_t sy = ty * 16 - (int32_t)cam_y;
+        for (int32_t tx = tx0; tx <= tx1; tx++) {
+            if (tx < 0 || tx * 2 >= stride_bytes) continue;
+            uint16_t map_off = (uint16_t)(ty * stride_bytes + tx * 2);
+            uint16_t entry = mem_r16(c, SEG_OFF(curr->map_seg, map_off));
+            if ((entry & prio_mask) == 0) continue;
+            if ((entry & 0x03FFU) == 0) continue;
+            int32_t sx = tx * 16 - (int32_t)cam_x;
+            draw_tile16(c, curr->blk_seg, entry, sx, sy, dst, vp_w, vp_h);
+        }
+    }
+}
+
+static void draw_sprite_clipped(const CpuState *c, uint16_t spr_id,
+                                int32_t sx, int32_t sy, int16_t dx_hot,
+                                int hflip, uint8_t pal_off,
+                                uint8_t *dst, int vp_w, int vp_h) {
+    uint16_t base_idx = mem_r16(c, SEG_OFF(ZX_SEG, 0x0316U));
+    uint16_t max_idx  = mem_r16(c, SEG_OFF(ZX_SEG, 0x0318U));
+    uint16_t idx      = (uint16_t)(spr_id + base_idx);
+    if ((int16_t)idx < 0 || idx >= max_idx) return;
+
+    uint16_t hdr_seg  = mem_r16(c, SEG_OFF(ZX_SEG, 0x0132U));
+    uint16_t hdr_off  = (uint16_t)(idx * 10U);
+    uint16_t w        = mem_r16(c, SEG_OFF(hdr_seg, hdr_off));
+    uint16_t h        = mem_r16(c, SEG_OFF(hdr_seg, (uint16_t)(hdr_off + 2U)));
+    uint16_t seg_rel  = mem_r16(c, SEG_OFF(hdr_seg, (uint16_t)(hdr_off + 4U)));
+    uint16_t data_off = (uint16_t)(mem_r16(c, SEG_OFF(hdr_seg, (uint16_t)(hdr_off + 6U))) + 0x1B80U);
+    uint16_t fmt      = mem_r16(c, SEG_OFF(hdr_seg, (uint16_t)(hdr_off + 8U)));
+    if (w == 0 || h == 0) return;
+
+    uint16_t ds = (uint16_t)(hdr_seg + seg_rel);
+    int32_t x0 = sx;
+    if (dx_hot != 0) {
+        x0 = hflip ? (sx - (int32_t)w + 1 - (int32_t)dx_hot) : (sx + (int32_t)dx_hot);
+    }
+
+    uint16_t fmt_lo = fmt & 0x000FU;
+    if (fmt_lo < 9U) return;
+
+    if (fmt_lo == 9U) {
+        /* 8-bit column-major RLE (runs can cross column boundaries) */
+        uint8_t ext_mask = mem_r8(c, SEG_OFF(ds, data_off));
+        uint16_t si = (uint16_t)(data_off + 1U);
+        int32_t col = 0;
+        int32_t row = 0;
+
+        while (col < (int32_t)w) {
+            uint8_t cmd = mem_r8(c, SEG_OFF(ds, si));
+            si = (uint16_t)(si + 1U);
+
+            if (cmd & 0x80U) {
+                int32_t cnt = (int32_t)(cmd & 0x7FU) + 1;
+                for (int32_t k = 0; k < cnt && col < (int32_t)w; k++) {
+                    uint8_t px = mem_r8(c, SEG_OFF(ds, si));
+                    si = (uint16_t)(si + 1U);
+                    if (px != 0) {
+                        int32_t dx = hflip ? (x0 + (int32_t)w - 1 - col) : (x0 + col);
+                        int32_t dy = sy + row;
+                        if (dx >= 0 && dx < vp_w && dy >= 0 && dy < vp_h) {
+                            dst[dy * vp_w + dx] = (uint8_t)(px + pal_off);
+                        }
+                    }
+                    if (++row >= (int32_t)h) {
+                        row = 0;
+                        col++;
+                    }
+                }
+            } else {
+                uint16_t cnt16;
+                if (cmd & ext_mask) {
+                    uint8_t lo = mem_r8(c, SEG_OFF(ds, si));
+                    si = (uint16_t)(si + 1U);
+                    cnt16 = (uint16_t)((((uint16_t)cmd << 8) | lo) & 0x3FFFU) + 1U;
+                } else {
+                    cnt16 = (uint16_t)cmd + 1U;
+                }
+                uint8_t px = mem_r8(c, SEG_OFF(ds, si));
+                si = (uint16_t)(si + 1U);
+                int32_t cnt = (int32_t)cnt16;
+                if (px == 0) {
+                    int32_t total = row + cnt;
+                    col += total / (int32_t)h;
+                    row = total % (int32_t)h;
+                } else {
+                    uint8_t val = (uint8_t)(px + pal_off);
+                    for (int32_t k = 0; k < cnt && col < (int32_t)w; k++) {
+                        int32_t dx = hflip ? (x0 + (int32_t)w - 1 - col) : (x0 + col);
+                        int32_t dy = sy + row;
+                        if (dx >= 0 && dx < vp_w && dy >= 0 && dy < vp_h) {
+                            dst[dy * vp_w + dx] = val;
+                        }
+                        if (++row >= (int32_t)h) {
+                            row = 0;
+                            col++;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        /* 4-bit row-major packed nibbles, 2-byte aligned width */
+        uint16_t row_bytes = (uint16_t)(((w + 3U) & 0xFFFCU) >> 1);
+        for (int32_t row = 0; row < (int32_t)h; row++) {
+            int32_t dy = sy + row;
+            if (dy < 0 || dy >= vp_h) continue;
+            uint8_t *out_row = &dst[dy * vp_w];
+            uint16_t si = (uint16_t)(data_off + (uint16_t)(row * (int32_t)row_bytes));
+            for (int32_t col = 0; col < (int32_t)w; col++) {
+                uint8_t byte_val = mem_r8(c, SEG_OFF(ds, (uint16_t)(si + (uint16_t)(col >> 1))));
+                uint8_t nib = (col & 1) ? (byte_val & 0x0FU) : ((byte_val >> 4) & 0x0FU);
+                if (nib != 0) {
+                    int32_t dx = hflip ? (x0 + (int32_t)w - 1 - col) : (x0 + col);
+                    if (dx >= 0 && dx < vp_w) {
+                        out_row[dx] = (uint8_t)(nib + pal_off);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static const SceneSprite *find_sprite_in(const SceneSnapshot *snap, const SceneSprite *cur,
+                                         int32_t max_dist, int *key_found) {
+    if (key_found) *key_found = 0;
+    if (!snap || !snap->valid) return NULL;
+    for (int i = 0; i < snap->sprite_count; i++) {
+        const SceneSprite *p = &snap->sprites[i];
+        if (p->entity_key == cur->entity_key && p->handler == cur->handler) {
+            if (key_found) *key_found = 1;
+            if (abs_i32((int32_t)cur->world_x - (int32_t)p->world_x) <= max_dist &&
+                abs_i32((int32_t)cur->world_y - (int32_t)p->world_y) <= max_dist) {
+                return p;
+            }
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/* Position of `cur` one logic frame ago. If the object was not drawn in the
+ * previous frame (blinking) but was two frames ago, use the midpoint. */
+static int find_prev_sprite_pos(const SceneSnapshot *prev, const SceneSnapshot *prev2,
+                                const SceneSprite *cur, int16_t *px, int16_t *py) {
+    int key_found = 0;
+    const SceneSprite *p = find_sprite_in(prev, cur, 48, &key_found);
+    if (p) {
+        *px = p->world_x;
+        *py = p->world_y;
+        return 1;
+    }
+    if (key_found) return 0; /* present last frame but teleported: no lerp */
+    const SceneSprite *p2 = find_sprite_in(prev2, cur, 96, NULL);
+    if (p2) {
+        *px = (int16_t)(((int32_t)p2->world_x + (int32_t)cur->world_x) / 2);
+        *py = (int16_t)(((int32_t)p2->world_y + (int32_t)cur->world_y) / 2);
+        return 1;
+    }
+    return 0;
+}
+
+static void render_sprite_queue(const CpuState *c,
+                                  const SceneSnapshot *prev,
+                                  const SceneSnapshot *prev2,
+                                  const SceneSnapshot *curr,
+                                  uint8_t queue_id,
+                                  int16_t cam_x, int16_t cam_y,
+                                  double alpha,
+                                  uint8_t *dst, int vp_w, int vp_h) {
+    uint16_t meta_seg = mem_r16(c, SEG_OFF(ZX_SEG, 0x0706U));
+    if (meta_seg == 0) return;
+
+    for (int i = 0; i < curr->sprite_count; i++) {
+        const SceneSprite *s = &curr->sprites[i];
+        if (s->queue_id != queue_id) continue;
+
+        int16_t wx = s->world_x;
+        int16_t wy = s->world_y;
+        int16_t pwx = 0, pwy = 0;
+        if (prev && find_prev_sprite_pos(prev, prev2, s, &pwx, &pwy)) {
+            wx = round_lerp_i16(pwx, s->world_x, alpha);
+            wy = round_lerp_i16(pwy, s->world_y, alpha);
+        }
+
+        int32_t sx = (int32_t)wx - (int32_t)cam_x;
+        int32_t sy = (int32_t)wy - (int32_t)cam_y;
+        int hflip = (s->frame_flags & 0x8000U) != 0;
+        uint16_t meta_idx = s->frame_flags & 0x1FFFU;
+        uint16_t si = mem_r16(c, SEG_OFF(meta_seg, (uint16_t)(meta_idx * 4U)));
+
+        for (int part = 0; part < 64; part++) {
+            uint16_t bx = mem_r16(c, SEG_OFF(meta_seg, si));
+            si = (uint16_t)(si + 2U);
+            if (bx == 0xFFFFU) break;
+            int16_t dx_hot = (int16_t)mem_r16(c, SEG_OFF(meta_seg, si));
+            int16_t dy_hot = (int16_t)mem_r16(c, SEG_OFF(meta_seg, (uint16_t)(si + 2U)));
+            si = (uint16_t)(si + 4U);
+
+            draw_sprite_clipped(c, (uint16_t)(bx + 0x0156U),
+                                sx, sy + (int32_t)dy_hot,
+                                dx_hot, hflip, s->pal_off,
+                                dst, vp_w, vp_h);
+        }
+    }
+}
+
+static void render_player(const CpuState *c,
+                          const SceneSnapshot *prev,
+                          const SceneSnapshot *curr,
+                          int16_t cam_x, int16_t cam_y,
+                          double alpha,
+                          uint8_t *dst, int vp_w, int vp_h) {
+    if (!curr->player.visible) return;
+
+    int16_t wx = curr->player.world_x;
+    int16_t wy = curr->player.world_y;
+    if (prev && prev->valid && prev->player.pos_valid &&
+        abs_i32((int32_t)wx - (int32_t)prev->player.world_x) <= 48 &&
+        abs_i32((int32_t)wy - (int32_t)prev->player.world_y) <= 48) {
+        wx = round_lerp_i16(prev->player.world_x, wx, alpha);
+        wy = round_lerp_i16(prev->player.world_y, wy, alpha);
+    }
+
+    int32_t sx = (int32_t)wx - (int32_t)cam_x;
+    int32_t sy = (int32_t)wy - (int32_t)cam_y;
+
+    uint16_t hot_seg = mem_r16(c, SEG_OFF(ZX_SEG, 0x071AU));
+    int16_t dx_hot = 0;
+    int16_t dy_hot = 1;
+    if (hot_seg != 0) {
+        uint16_t off = (uint16_t)(curr->player.frame * 4U);
+        dx_hot = (int16_t)mem_r16(c, SEG_OFF(hot_seg, off));
+        dy_hot = (int16_t)(mem_r16(c, SEG_OFF(hot_seg, (uint16_t)(off + 2U))) + 1U);
+    }
+
+    draw_sprite_clipped(c, (uint16_t)(curr->player.frame + 9U),
+                        sx, sy + (int32_t)dy_hot,
+                        dx_hot, curr->player.hflip, 0,
+                        dst, vp_w, vp_h);
+}
+
+void scene_render_viewport(const CpuState *c,
+                           const SceneSnapshot *prev,
+                           const SceneSnapshot *curr,
+                           double alpha,
+                           uint8_t *dst, int vp_w, int vp_h) {
+    if (!c || !curr || !curr->valid || !dst || vp_w <= 0 || vp_h <= 0) return;
+
+    if (alpha < 0.0) alpha = 0.0;
+    if (alpha > 1.0) alpha = 1.0;
+
+    int continuous = snapshots_continuous(prev, curr);
+    const SceneSnapshot *prev2 = (continuous && prev == &g_prev && snapshots_continuous(&g_prev2, curr))
+                                 ? &g_prev2 : NULL;
+    int16_t cam_x = continuous ? round_lerp_i16(prev->cam_x, curr->cam_x, alpha) : curr->cam_x;
+    int16_t cam_y = continuous ? round_lerp_i16(prev->cam_y, curr->cam_y, alpha) : curr->cam_y;
+
+    if (curr->mode == SCENE_MODE_LEVEL) {
+        int wrap_x = (int)curr->pmap_stride * 4;
+        int wrap_y = (int)curr->pmap_rows * 8;
+        int16_t px_x = continuous ? wrap_lerp_i16(prev->px_cam_x, curr->px_cam_x, wrap_x, alpha) : curr->px_cam_x;
+        int16_t px_y = continuous ? wrap_lerp_i16(prev->px_cam_y, curr->px_cam_y, wrap_y, alpha) : curr->px_cam_y;
+
+        render_parallax(c, curr, px_x, px_y, dst, vp_w, vp_h);
+        render_tilemap_pass(c, curr, cam_x, cam_y, 0x8000U, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 1, cam_x, cam_y, alpha, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 0, cam_x, cam_y, alpha, dst, vp_w, vp_h);
+        render_player(c, continuous ? prev : NULL, curr, cam_x, cam_y, alpha, dst, vp_w, vp_h);
+        render_tilemap_pass(c, curr, cam_x, cam_y, 0x4000U, dst, vp_w, vp_h);
+    } else if (curr->mode == SCENE_MODE_BONUS) {
+        render_bonus_gradient(curr, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 1, cam_x, cam_y, alpha, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 0, cam_x, cam_y, alpha, dst, vp_w, vp_h);
+        render_player(c, continuous ? prev : NULL, curr, cam_x, cam_y, alpha, dst, vp_w, vp_h);
+    }
+}
+
+void scene_on_gameplay_wait_enter(CpuState *c, SceneMode mode) {
+    if (!c) return;
+
+    g_prev2 = g_prev;
+    g_prev = g_curr;
+    memset(&g_curr, 0, sizeof(g_curr));
+
+    g_curr.valid        = 1;
+    g_curr.mode         = mode;
+    g_curr.level_id     = mem_r16(c, SEG_OFF(ZX_SEG, 0x41D9U));
+    g_curr.theme        = mem_r16(c, SEG_OFF(ZX_SEG, 0x0760U));
+
+    g_curr.map_seg      = mem_r16(c, SEG_OFF(ZX_SEG, 0x0708U));
+    g_curr.blk_seg      = mem_r16(c, SEG_OFF(ZX_SEG, 0x070AU));
+    g_curr.map_stride   = mem_r16(c, SEG_OFF(ZX_SEG, 0x0748U));
+    g_curr.map_rows     = mem_r16(c, SEG_OFF(ZX_SEG, 0x074AU));
+
+    g_curr.pmap_seg     = mem_r16(c, SEG_OFF(ZX_SEG, 0x070CU));
+    g_curr.pblk_seg     = mem_r16(c, SEG_OFF(ZX_SEG, 0x070EU));
+    g_curr.pmap_stride  = mem_r16(c, SEG_OFF(ZX_SEG, 0x074CU));
+    g_curr.pmap_rows    = mem_r16(c, SEG_OFF(ZX_SEG, 0x074EU));
+
+    g_curr.cam_x        = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0744U));
+    g_curr.cam_y        = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0746U));
+    g_curr.px_cam_x     = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0750U));
+    g_curr.px_cam_y     = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0756U));
+    g_curr.vga_x        = mem_r16(c, SEG_OFF(ZX_SEG, 0x0780U));
+    g_curr.vga_y        = mem_r16(c, SEG_OFF(ZX_SEG, 0x0782U));
+
+    g_curr.grad_start_col = mem_r16(c, SEG_OFF(ZX_SEG, 0x030EU));
+    g_curr.grad_band_h    = mem_r16(c, SEG_OFF(ZX_SEG, 0x0310U));
+    g_curr.bonus_flag     = mem_r16(c, SEG_OFF(ZX_SEG, 0x41FFU));
+    g_curr.solid_bg_col   = mem_r8(c, SEG_OFF(ZX_SEG, 0x02C0U));
+
+    g_curr.sprite_count = g_stage_count;
+    if (g_stage_count > 0) {
+        memcpy(g_curr.sprites, g_stage_sprites, (size_t)g_stage_count * sizeof(SceneSprite));
+    }
+
+    capture_player(c, mode, g_curr.cam_y, &g_curr.player);
+
+    if (!snapshots_continuous(&g_prev, &g_curr)) {
+        g_prev = g_curr;
+        g_prev2.valid = 0;
+    }
+
+    g_in_wait = 1;
+    if (mode == SCENE_MODE_BONUS) {
+        g_wait_allow_interp = 1;
+    } else {
+        uint16_t d86 = mem_r16(c, SEG_OFF(ZX_SEG, 0x0D86U));
+        uint16_t d80 = mem_r16(c, SEG_OFF(ZX_SEG, 0x0D80U));
+        g_wait_allow_interp = (d86 == 0 && d80 == 0);
+    }
+
+    /* Ticks already elapsed since the previous wait released (logic overran a
+     * tick boundary): anchor interpolation at the real start of this frame. */
+    {
+        uint16_t cur_t = mem_r16(c, SEG_OFF(ZX_SEG, 0x02B6U));
+        uint16_t tgt_t = mem_r16(c, SEG_OFF(ZX_SEG, 0x02B8U));
+        int16_t elapsed = (int16_t)(uint16_t)(cur_t - tgt_t);
+        video_on_logic_tick(elapsed < 0 ? 0 : (elapsed > 3 ? 3 : (int)elapsed));
+    }
+
+    if (g_verify_mode && mode == SCENE_MODE_LEVEL && g_wait_allow_interp) {
+        uint16_t bb_seg = mem_r16(c, SEG_OFF(ZX_SEG, 0x012EU));
+        if (bb_seg != 0) {
+            uint8_t test_vp[SCENE_VP_W * SCENE_VP_H];
+            scene_render_viewport(c, &g_prev, &g_curr, 1.0, test_vp, SCENE_VP_W, SCENE_VP_H);
+            const uint8_t *orig_vp = &c->mem[SEG_OFF(bb_seg, 0U)];
+
+            uint64_t mismatches = 0;
+            for (int i = 0; i < SCENE_VP_W * SCENE_VP_H; i++) {
+                if (test_vp[i] != orig_vp[i]) {
+                    if (mismatches == 0 && g_verify_logs < 8) {
+                        int mx = i % SCENE_VP_W;
+                        int my = i / SCENE_VP_W;
+                        fprintf(stderr,
+                                "VERIFY_MISMATCH frame=%llu lvl=%u theme=%u cam=(%d,%d) px=(%d,%d) at (%d,%d): got=0x%02X orig=0x%02X\n",
+                                (unsigned long long)g_verify_frames,
+                                (unsigned)g_curr.level_id, (unsigned)g_curr.theme,
+                                (int)g_curr.cam_x, (int)g_curr.cam_y,
+                                (int)g_curr.px_cam_x, (int)g_curr.px_cam_y,
+                                mx, my, (unsigned)test_vp[i], (unsigned)orig_vp[i]);
+                        g_verify_logs++;
+                    }
+                    mismatches++;
+                }
+            }
+            g_verify_frames++;
+            if (mismatches > 0) {
+                g_verify_mismatch_frames++;
+                g_verify_mismatch_pixels += mismatches;
+            }
+
+            if (abs_i32((int32_t)g_curr.cam_x - (int32_t)g_prev.cam_x) >= 2 ||
+                abs_i32((int32_t)g_curr.cam_y - (int32_t)g_prev.cam_y) >= 2 ||
+                (g_curr.player.visible && g_prev.player.visible &&
+                 (abs_i32((int32_t)g_curr.player.world_x - (int32_t)g_prev.player.world_x) >= 2 ||
+                  abs_i32((int32_t)g_curr.player.world_y - (int32_t)g_prev.player.world_y) >= 2))) {
+                uint8_t mid_vp[SCENE_VP_W * SCENE_VP_H];
+                scene_render_viewport(c, &g_prev, &g_curr, 0.5, mid_vp, SCENE_VP_W, SCENE_VP_H);
+                g_verify_mid_candidates++;
+                if (memcmp(mid_vp, test_vp, sizeof(mid_vp)) != 0) {
+                    g_verify_mid_distinct++;
+                }
+            }
+        }
+    }
+}
+
+void scene_on_gameplay_wait_exit(void) {
+    g_in_wait = 0;
+    video_on_logic_wait_exit(g_wait_allow_interp && g_curr.valid);
+}
+
+int scene_is_in_gameplay_wait(void) {
+    return g_in_wait;
+}
+
+int scene_can_interpolate(void) {
+    return g_in_wait && g_wait_allow_interp && g_curr.valid;
+}
+
+int scene_compose_rgba(const CpuState *c, double alpha,
+                       const uint8_t pal[256][3],
+                       uint32_t *out_rgba, int fb_w, int fb_h) {
+    if (!c || !out_rgba || !scene_can_interpolate()) return 0;
+    if (fb_w != 320 || fb_h != 200) return 0;
+
+    uint8_t idx_buf[320 * 200];
+    uint16_t start_off = video_get_crtc_start();
+    const uint8_t *vram = &c->mem[0xA0000U];
+    if (start_off == 0) {
+        memcpy(idx_buf, vram, sizeof(idx_buf));
+    } else {
+        for (int i = 0; i < 320 * 200; i++) {
+            idx_buf[i] = vram[(start_off + i) & 0xFFFFU];
+        }
+    }
+
+    uint8_t vp_buf[SCENE_VP_W * SCENE_VP_H];
+    scene_render_viewport(c, &g_prev, &g_curr, alpha, vp_buf, SCENE_VP_W, SCENE_VP_H);
+
+    int vx = (int)g_curr.vga_x;
+    int vy = (int)g_curr.vga_y;
+    for (int y = 0; y < SCENE_VP_H; y++) {
+        int dy = vy + y;
+        if (dy < 0 || dy >= fb_h) continue;
+        for (int x = 0; x < SCENE_VP_W; x++) {
+            int dx = vx + x;
+            if (dx >= 0 && dx < fb_w) {
+                idx_buf[dy * fb_w + dx] = vp_buf[y * SCENE_VP_W + x];
+            }
+        }
+    }
+
+    for (int i = 0; i < 320 * 200; i++) {
+        uint8_t idx = idx_buf[i];
+        uint8_t r = pal[idx][0];
+        uint8_t g = pal[idx][1];
+        uint8_t b = pal[idx][2];
+        out_rgba[i] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+    }
+
+    return 1;
+}
+
+void scene_print_verify_report(void) {
+    printf("SCENE_VERIFY verified_frames=%llu mismatch_frames=%llu mismatch_px=%llu mid_candidates=%llu interp_distinct_mid_frames=%llu\n",
+           (unsigned long long)g_verify_frames,
+           (unsigned long long)g_verify_mismatch_frames,
+           (unsigned long long)g_verify_mismatch_pixels,
+           (unsigned long long)g_verify_mid_candidates,
+           (unsigned long long)g_verify_mid_distinct);
+}
+
+int scene_verify_ok(void) {
+    return (g_verify_frames >= 200 && g_verify_mismatch_pixels == 0 && g_verify_mid_distinct >= 100);
+}

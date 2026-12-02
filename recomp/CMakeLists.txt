@@ -16,6 +16,7 @@ set(RUNTIME_SOURCES
     src/runtime/opl2.c
     src/runtime/audio_ext.c
     src/runtime/audio.c
+    src/runtime/scene.c
     src/runtime/video.c
     src/runtime/input.c
 )

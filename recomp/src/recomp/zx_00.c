@@ -1,6 +1,7 @@
 /* Auto-generated static recompilation of ZX.BUM (chunk 00) */
 #include "recomp.h"
 #include "../runtime/video.h"
+#include "../runtime/scene.h"
 
 uint16_t zx_chunk_00(CpuState *c, uint16_t ip) {
     switch (ip) {
@@ -405,9 +406,11 @@ L_0551:
 L_0554:
     push16(c, 0x0557); return 0x1a93;
 L_0557:
+    scene_on_gameplay_wait_enter(c, SCENE_MODE_LEVEL);
     c->cx = (uint16_t)(0x3U);
     push16(c, 0x055d); return 0xee8a;
 L_055d:
+    scene_on_gameplay_wait_exit();
     push16(c, 0x0560); return 0x1ecc;
 L_0560:
     push16(c, 0x0563); return 0x1ef6;

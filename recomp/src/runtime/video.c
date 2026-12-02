@@ -3,6 +3,7 @@
 #include "osd.h"
 #include "input.h"
 #include "audio.h"
+#include "scene.h"
 #include "../recomp/recomp.h"
 #include <SDL.h>
 #include <stdio.h>
@@ -18,7 +19,7 @@
 
 #define FB_W 320
 #define FB_H 200
-#define FRAME_NS (1000000000.0 / 70.0)
+#define SIM_TICK_NS (1000000000.0 / 70.0)
 
 static RemasterConfig  g_default_cfg;
 static RemasterConfig *g_cfg = &g_default_cfg;
@@ -43,16 +44,71 @@ static uint8_t  g_overscan = 0;
 static uint8_t  g_mode = 0x03;
 
 static uint64_t g_perf_freq = 1;
-static uint64_t g_last_frame_tick = 0;
+static uint64_t g_start_perf = 0;
 static uint64_t g_last_present_tick = 0;
 static uint64_t g_frame_count = 0;
 static uint32_t g_vblank_polls = 0;
 static uint8_t  g_in_vblank = 0;
 static double   g_fps = 70.0;
 
+static double   g_sim_clock_ns = 0.0;
+static double   g_next_sim_ns = 0.0;
+static double   g_logic_tick_start_ns = 0.0;
+static double   g_logic_tick_period_ns = 3.0 * SIM_TICK_NS;
+static double   g_wait_exit_ns = -1.0e18;
+static int      g_wait_exit_interp = 0;
+static double   g_present_period_ns = 0.0;
+static double   g_next_present_ns = 0.0;
+static double   g_last_present_ns = 0.0;
+static double   g_fps_accum_sec = 0.0;
+static int      g_fps_accum_frames = 0;
+static int      g_monitor_hz = 60;
+static int      g_effective_vsync = 1;
+static int      g_applied_vsync = -1;
+
 static int g_fullscreen = 0;
 static int g_smoke_frames = 0;
 static const char *g_dump_prefix = NULL;
+
+static double get_now_ns(void) {
+    uint64_t raw = SDL_GetPerformanceCounter();
+    return ((double)(raw - g_start_perf) * 1000000000.0) / (double)g_perf_freq;
+}
+
+static void apply_display_pacing(void) {
+    if (g_win) {
+        SDL_DisplayMode dm;
+        if (SDL_GetWindowDisplayMode(g_win, &dm) == 0 && dm.refresh_rate > 0) {
+            g_monitor_hz = dm.refresh_rate;
+        } else if (SDL_GetCurrentDisplayMode(0, &dm) == 0 && dm.refresh_rate > 0) {
+            g_monitor_hz = dm.refresh_rate;
+        }
+    }
+    if (g_monitor_hz <= 0) g_monitor_hz = 60;
+
+    int want_vsync = (g_cfg->vsync && (g_cfg->target_fps == 0 || g_cfg->target_fps == g_monitor_hz)) ? 1 : 0;
+    if (want_vsync != g_applied_vsync) {
+        if (g_use_gl) {
+            gl_renderer_set_vsync(want_vsync);
+        }
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        else if (g_ren) {
+            SDL_RenderSetVSync(g_ren, want_vsync);
+        }
+#endif
+        g_applied_vsync = want_vsync;
+    }
+    g_effective_vsync = want_vsync;
+
+    if (g_cfg->target_fps > 0) {
+        g_present_period_ns = 1000000000.0 / (double)g_cfg->target_fps;
+    } else if (g_effective_vsync && g_use_gl) {
+        g_present_period_ns = 0.0;
+    } else {
+        g_present_period_ns = 1000000000.0 / (double)g_monitor_hz;
+    }
+    g_next_present_ns = get_now_ns();
+}
 
 static void make_dir_if_needed(const char *dir) {
 #ifdef _WIN32
@@ -225,16 +281,22 @@ static void save_screenshot(void) {
     }
 }
 
-static void render_frame(CpuState *c) {
-    uint16_t start_off = ((uint16_t)g_crtc_regs[0x0C] << 8) | g_crtc_regs[0x0D];
-    const uint8_t *vram = &c->mem[0xA0000U];
+static void render_frame(CpuState *c, double alpha, int allow_interp) {
+    int interp_used = 0;
     if (g_mode == 0x13) {
-        for (int i = 0; i < FB_W * FB_H; i++) {
-            uint8_t idx = vram[(start_off + i) & 0xFFFFU];
-            uint8_t r = g_pal[idx][0];
-            uint8_t g = g_pal[idx][1];
-            uint8_t b = g_pal[idx][2];
-            g_rgba[i] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+        if (allow_interp && g_cfg->interpolation &&
+            scene_compose_rgba(c, alpha, g_pal, g_rgba, FB_W, FB_H)) {
+            interp_used = 1;
+        } else {
+            uint16_t start_off = ((uint16_t)g_crtc_regs[0x0C] << 8) | g_crtc_regs[0x0D];
+            const uint8_t *vram = &c->mem[0xA0000U];
+            for (int i = 0; i < FB_W * FB_H; i++) {
+                uint8_t idx = vram[(start_off + i) & 0xFFFFU];
+                uint8_t r = g_pal[idx][0];
+                uint8_t g = g_pal[idx][1];
+                uint8_t b = g_pal[idx][2];
+                g_rgba[i] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+            }
         }
     } else {
         memset(g_rgba, 0, sizeof(g_rgba));
@@ -247,14 +309,20 @@ static void render_frame(CpuState *c) {
                     : (1.0 / 70.0);
         g_last_present_tick = now;
         if (dt > 0.0001 && dt < 0.5) {
-            double inst_fps = 1.0 / dt;
-            g_fps = g_fps * 0.9 + inst_fps * 0.1;
+            g_fps_accum_sec += dt;
+            g_fps_accum_frames++;
+            if (g_fps_accum_sec >= 0.25) {
+                g_fps = (double)g_fps_accum_frames / g_fps_accum_sec;
+                g_fps_accum_sec = 0.0;
+                g_fps_accum_frames = 0;
+            }
         }
 
         osd_update(dt, g_fps, g_cfg->show_fps,
                    config_filter_name(g_cfg->filter),
                    config_aspect_name(g_cfg->aspect),
-                   g_cfg->integer_scale);
+                   g_cfg->integer_scale,
+                   interp_used);
 
         int cx = 0, cy = 0, cw = FB_W, ch = FB_H;
         detect_crop_rect(g_cfg->aspect, &cx, &cy, &cw, &ch);
@@ -410,6 +478,30 @@ static int handle_hotkey_event(const SDL_Event *ev) {
                 osd_notify("Integer Scale: %s", g_cfg->integer_scale ? "ON" : "OFF");
             }
             return 1;
+        case SDLK_LEFTBRACKET:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                g_cfg->interpolation = !g_cfg->interpolation;
+                g_cfg->dirty = 1;
+                osd_notify("Interpolation: %s", g_cfg->interpolation ? "ON (Smooth)" : "OFF (23Hz)");
+            }
+            return 1;
+        case SDLK_RIGHTBRACKET:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                static const int fps_presets[] = { 0, 60, 120, 144, 240 };
+                int cur_idx = 0;
+                for (int k = 0; k < 5; k++) {
+                    if (g_cfg->target_fps == fps_presets[k]) { cur_idx = k; break; }
+                }
+                g_cfg->target_fps = fps_presets[(cur_idx + 1) % 5];
+                g_cfg->dirty = 1;
+                apply_display_pacing();
+                if (g_cfg->target_fps == 0) {
+                    osd_notify("FPS Limit: Auto (%s)", g_effective_vsync ? "VSync" : "Monitor");
+                } else {
+                    osd_notify("FPS Limit: %d FPS", g_cfg->target_fps);
+                }
+            }
+            return 1;
         case SDLK_F7:
             if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
                 g_cfg->show_fps = !g_cfg->show_fps;
@@ -489,44 +581,7 @@ static int handle_hotkey_event(const SDL_Event *ev) {
     }
 }
 
-static void step_frame(CpuState *c, int wait_vsync) {
-    if (g_smoke_frames > 0) {
-        g_frame_count++;
-        inject_smoke_inputs(c, g_frame_count);
-        audio_tick_sync(c);
-        if (mem_r8(c, SEG_OFF(ZX_SEG, 0x0144)) != 0) {
-            zx_invoke_irq0(c);
-        }
-        render_frame(c);
-        if (g_frame_count >= (uint64_t)g_smoke_frames) {
-            c->running = 0;
-        }
-        return;
-    }
-
-    static int g_idle_pumps = 0;
-    uint64_t now = SDL_GetPerformanceCounter();
-    double elapsed_ns = ((double)(now - g_last_frame_tick) * 1000000000.0) / (double)g_perf_freq;
-    if (wait_vsync && elapsed_ns < FRAME_NS) {
-        double rem_ms = (FRAME_NS - elapsed_ns) / 1000000.0;
-        if (rem_ms > 1.5) {
-            SDL_Delay((Uint32)(rem_ms - 1.0));
-        }
-        while (1) {
-            now = SDL_GetPerformanceCounter();
-            elapsed_ns = ((double)(now - g_last_frame_tick) * 1000000000.0) / (double)g_perf_freq;
-            if (elapsed_ns >= FRAME_NS) break;
-        }
-    } else if (!wait_vsync && elapsed_ns < FRAME_NS) {
-        if (++g_idle_pumps >= 64) {
-            SDL_Delay(1);
-            g_idle_pumps = 0;
-        }
-        return;
-    }
-
-    g_idle_pumps = 0;
-    g_last_frame_tick = now;
+static void run_one_sim_tick(CpuState *c) {
     g_frame_count++;
 
     SDL_Event ev;
@@ -546,7 +601,159 @@ static void step_frame(CpuState *c, int wait_vsync) {
     if (mem_r8(c, SEG_OFF(ZX_SEG, 0x0144)) != 0) {
         zx_invoke_irq0(c);
     }
-    render_frame(c);
+}
+
+/* Between a gameplay wait releasing and the next wait being entered the game
+ * is running its logic: VRAM then still holds the previous frame (the blit
+ * from the back buffer happens right after the wait) or is half-copied.
+ * Presenting it would snap the picture back from the interpolated position,
+ * so during normal interpolated gameplay only the wait phase presents. If the
+ * logic phase runs longer than one logic frame (transitions, loading), fall
+ * back to presenting VRAM as before. */
+static int logic_phase_present_blocked(double now_ns) {
+    if (!g_cfg->interpolation || !g_wait_exit_interp) return 0;
+    return (now_ns - g_wait_exit_ns) < (3.0 * SIM_TICK_NS + 5000000.0);
+}
+
+static double compute_interp_alpha(double now_ns) {
+    if (g_logic_tick_period_ns <= 0.0) return 1.0;
+    double a = (now_ns - g_logic_tick_start_ns) / g_logic_tick_period_ns;
+    if (a < 0.0) a = 0.0;
+    if (a > 1.0) a = 1.0;
+    return a;
+}
+
+static void step_frame(CpuState *c, int wait_vsync) {
+    if (g_smoke_frames > 0) {
+        g_frame_count++;
+        inject_smoke_inputs(c, g_frame_count);
+        audio_tick_sync(c);
+        if (mem_r8(c, SEG_OFF(ZX_SEG, 0x0144)) != 0) {
+            zx_invoke_irq0(c);
+        }
+        render_frame(c, 1.0, 0);
+        if (g_frame_count >= (uint64_t)g_smoke_frames) {
+            c->running = 0;
+        }
+        return;
+    }
+
+    int ran_sim_for_wait = 0;
+    double fallback_present_ns = (g_present_period_ns > 0.0)
+                                     ? g_present_period_ns
+                                     : (1000000000.0 / (double)(g_monitor_hz > 0 ? g_monitor_hz : 60));
+
+    while (c->running) {
+        double now_ns = get_now_ns();
+        if (now_ns - g_next_sim_ns > 4.0 * SIM_TICK_NS) {
+            g_next_sim_ns = now_ns;
+            g_sim_clock_ns = now_ns;
+        }
+
+        int sim_steps = 0;
+        while (now_ns >= g_next_sim_ns && sim_steps < 4 && c->running) {
+            g_sim_clock_ns = g_next_sim_ns;
+            g_next_sim_ns += SIM_TICK_NS;
+            run_one_sim_tick(c);
+            sim_steps++;
+            ran_sim_for_wait = 1;
+            if (!c->running) return;
+
+            if (scene_is_in_gameplay_wait()) {
+                uint16_t cur_t = mem_r16(c, SEG_OFF(ZX_SEG, 0x02B6U));
+                uint16_t tgt_t = mem_r16(c, SEG_OFF(ZX_SEG, 0x02B8U));
+                if ((uint16_t)(cur_t - tgt_t) >= 3U) {
+                    return;
+                }
+            }
+            now_ns = get_now_ns();
+        }
+
+        if (!c->running) return;
+
+        int in_wait = scene_is_in_gameplay_wait() || wait_vsync;
+        int present_due = 0;
+        if (in_wait) {
+            present_due = (g_present_period_ns <= 0.0) || (now_ns >= g_next_present_ns);
+        } else {
+            present_due = ((now_ns - g_last_present_ns) >= fallback_present_ns) &&
+                          ((g_present_period_ns <= 0.0) || (now_ns >= g_next_present_ns)) &&
+                          !logic_phase_present_blocked(now_ns);
+        }
+
+        if (present_due && (!wait_vsync || ran_sim_for_wait || !scene_is_in_gameplay_wait())) {
+            double alpha = compute_interp_alpha(now_ns);
+            render_frame(c, alpha, 1);
+
+            double post_ns = get_now_ns();
+            g_last_present_ns = post_ns;
+            if (g_present_period_ns > 0.0) {
+                g_next_present_ns += g_present_period_ns;
+                if (post_ns - g_next_present_ns > g_present_period_ns * 2.0) {
+                    g_next_present_ns = post_ns + g_present_period_ns;
+                }
+            }
+
+            /* Catch up simulation ticks that elapsed during SwapWindow / VSync */
+            if (post_ns - g_next_sim_ns > 4.0 * SIM_TICK_NS) {
+                g_next_sim_ns = post_ns;
+                g_sim_clock_ns = post_ns;
+            }
+            int post_steps = 0;
+            while (post_ns >= g_next_sim_ns && post_steps < 4 && c->running) {
+                g_sim_clock_ns = g_next_sim_ns;
+                g_next_sim_ns += SIM_TICK_NS;
+                run_one_sim_tick(c);
+                post_steps++;
+                ran_sim_for_wait = 1;
+                if (!c->running) return;
+                if (scene_is_in_gameplay_wait()) {
+                    uint16_t cur_t = mem_r16(c, SEG_OFF(ZX_SEG, 0x02B6U));
+                    uint16_t tgt_t = mem_r16(c, SEG_OFF(ZX_SEG, 0x02B8U));
+                    if ((uint16_t)(cur_t - tgt_t) >= 3U) {
+                        return;
+                    }
+                }
+                post_ns = get_now_ns();
+            }
+        }
+
+        if (!wait_vsync) {
+            if (scene_is_in_gameplay_wait()) {
+                double cur_ns = get_now_ns();
+                double rem_ns = g_next_sim_ns - cur_ns;
+                if (g_present_period_ns > 0.0) {
+                    double p_rem = g_next_present_ns - cur_ns;
+                    if (p_rem < rem_ns) rem_ns = p_rem;
+                }
+                if (rem_ns > 2000000.0) {
+                    SDL_Delay(1);
+                }
+            } else {
+                double cur_ns = get_now_ns();
+                /* Never sleep inside the game's logic phase: it only delays the frame */
+                if (!logic_phase_present_blocked(cur_ns) &&
+                    (cur_ns - g_last_present_ns) >= fallback_present_ns &&
+                    (g_next_sim_ns - cur_ns) > 2000000.0) {
+                    SDL_Delay(1);
+                }
+            }
+            return;
+        }
+
+        if (ran_sim_for_wait) {
+            return;
+        }
+
+        double next_ns = g_next_sim_ns;
+        if (g_present_period_ns > 0.0 && g_next_present_ns < next_ns) {
+            next_ns = g_next_present_ns;
+        }
+        double rem_ms = (next_ns - get_now_ns()) / 1000000.0;
+        if (rem_ms > 2.0) {
+            SDL_Delay(1);
+        }
+    }
 }
 
 void video_init(RemasterConfig *cfg, int smoke_frames, const char *dump_prefix) {
@@ -561,9 +768,23 @@ void video_init(RemasterConfig *cfg, int smoke_frames, const char *dump_prefix) 
     g_smoke_frames = smoke_frames;
     g_dump_prefix = dump_prefix;
     g_perf_freq = SDL_GetPerformanceFrequency();
-    g_last_frame_tick = SDL_GetPerformanceCounter();
+    g_start_perf = SDL_GetPerformanceCounter();
     g_last_present_tick = 0;
     g_fps = 70.0;
+    g_sim_clock_ns = 0.0;
+    g_next_sim_ns = SIM_TICK_NS;
+    g_logic_tick_start_ns = 0.0;
+    g_logic_tick_period_ns = 3.0 * SIM_TICK_NS;
+    g_wait_exit_ns = -1.0e18;
+    g_wait_exit_interp = 0;
+    g_present_period_ns = 0.0;
+    g_next_present_ns = 0.0;
+    g_last_present_ns = 0.0;
+    g_fps_accum_sec = 0.0;
+    g_fps_accum_frames = 0;
+    g_monitor_hz = 60;
+    g_effective_vsync = 1;
+    g_applied_vsync = -1;
     g_use_gl = 0;
     g_sdl_tex_filter = -1;
     memset(g_pal, 0, sizeof(g_pal));
@@ -596,6 +817,7 @@ void video_init(RemasterConfig *cfg, int smoke_frames, const char *dump_prefix) 
                                  w, h, base_flags | SDL_WINDOW_OPENGL);
         if (g_win && gl_renderer_init(g_win, g_cfg->vsync)) {
             g_use_gl = 1;
+            apply_display_pacing();
             return;
         }
 
@@ -623,6 +845,7 @@ void video_init(RemasterConfig *cfg, int smoke_frames, const char *dump_prefix) 
             SDL_SetTextureBlendMode(g_osd_tex, SDL_BLENDMODE_BLEND);
         }
     }
+    apply_display_pacing();
 }
 
 void video_shutdown(void) {
@@ -719,6 +942,25 @@ uint8_t video_vblank_status(CpuState *c) {
 
 void video_pump(CpuState *c) {
     step_frame(c, 0);
+}
+
+void video_on_logic_tick(int elapsed_ticks) {
+    /* g_sim_clock_ns is the scheduled time of the last 70 Hz tick. If the logic
+     * frame overran tick boundaries, the frame really started elapsed_ticks
+     * earlier (when the previous wait released): anchor alpha there so it keeps
+     * advancing at a constant rate instead of restarting from 0. */
+    if (elapsed_ticks < 0) elapsed_ticks = 0;
+    g_logic_tick_start_ns = g_sim_clock_ns - (double)elapsed_ticks * SIM_TICK_NS;
+    g_logic_tick_period_ns = 3.0 * SIM_TICK_NS;
+}
+
+void video_on_logic_wait_exit(int interp_allowed) {
+    g_wait_exit_ns = g_sim_clock_ns;
+    g_wait_exit_interp = interp_allowed ? 1 : 0;
+}
+
+uint16_t video_get_crtc_start(void) {
+    return ((uint16_t)g_crtc_regs[0x0C] << 8) | g_crtc_regs[0x0D];
 }
 
 uint64_t video_get_frame_count(void) {
