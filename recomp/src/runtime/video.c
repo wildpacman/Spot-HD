@@ -1,4 +1,6 @@
 #include "video.h"
+#include "gl_renderer.h"
+#include "osd.h"
 #include "input.h"
 #include "audio.h"
 #include "../recomp/recomp.h"
@@ -6,16 +8,30 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
 
 #define FB_W 320
 #define FB_H 200
 #define FRAME_NS (1000000000.0 / 70.0)
 
+static RemasterConfig  g_default_cfg;
+static RemasterConfig *g_cfg = &g_default_cfg;
+
 static SDL_Window   *g_win = NULL;
 static SDL_Renderer *g_ren = NULL;
 static SDL_Texture  *g_tex = NULL;
+static SDL_Texture  *g_osd_tex = NULL;
+static int           g_use_gl = 0;
+static int           g_sdl_tex_filter = -1;
 
-static uint32_t g_argb[FB_W * FB_H];
+/* Stored as 0xAABBGGRR (R in byte 0, G in byte 1, B in byte 2, A in byte 3) */
+static uint32_t g_rgba[FB_W * FB_H];
 static uint8_t  g_pal[256][3];
 static uint8_t  g_dac_w_idx = 0, g_dac_w_comp = 0;
 static uint8_t  g_dac_r_idx = 0, g_dac_r_comp = 0;
@@ -28,41 +44,185 @@ static uint8_t  g_mode = 0x03;
 
 static uint64_t g_perf_freq = 1;
 static uint64_t g_last_frame_tick = 0;
+static uint64_t g_last_present_tick = 0;
 static uint64_t g_frame_count = 0;
 static uint32_t g_vblank_polls = 0;
 static uint8_t  g_in_vblank = 0;
+static double   g_fps = 70.0;
 
 static int g_fullscreen = 0;
 static int g_smoke_frames = 0;
 static const char *g_dump_prefix = NULL;
 
-static void write_bmp_320x200(const char *path, const uint32_t *argb) {
+static void make_dir_if_needed(const char *dir) {
+#ifdef _WIN32
+    _mkdir(dir);
+#else
+    mkdir(dir, 0755);
+#endif
+}
+
+static int write_bmp_rect(const char *path, const uint32_t *rgba,
+                          int stride, int rx, int ry, int rw, int rh) {
     FILE *fp = fopen(path, "wb");
-    if (!fp) return;
-    uint32_t img_size = FB_W * FB_H * 3;
-    uint32_t file_size = 54 + img_size;
+    if (!fp) return 0;
+
+    uint32_t row_bytes = (uint32_t)((rw * 3 + 3) & ~3);
+    uint32_t img_size = row_bytes * (uint32_t)rh;
+    uint32_t file_size = 54U + img_size;
     uint8_t hdr[54] = {0};
     hdr[0] = 'B'; hdr[1] = 'M';
-    hdr[2] = (uint8_t)(file_size); hdr[3] = (uint8_t)(file_size >> 8);
+    hdr[2] = (uint8_t)(file_size);       hdr[3] = (uint8_t)(file_size >> 8);
     hdr[4] = (uint8_t)(file_size >> 16); hdr[5] = (uint8_t)(file_size >> 24);
     hdr[10] = 54;
     hdr[14] = 40;
-    hdr[18] = (uint8_t)(FB_W); hdr[19] = (uint8_t)(FB_W >> 8);
-    hdr[22] = (uint8_t)(FB_H); hdr[23] = (uint8_t)(FB_H >> 8);
+    hdr[18] = (uint8_t)(rw);       hdr[19] = (uint8_t)(rw >> 8);
+    hdr[22] = (uint8_t)(rh);       hdr[23] = (uint8_t)(rh >> 8);
     hdr[26] = 1;
     hdr[28] = 24;
     fwrite(hdr, 1, 54, fp);
-    uint8_t row[FB_W * 3];
-    for (int y = FB_H - 1; y >= 0; y--) {
-        for (int x = 0; x < FB_W; x++) {
-            uint32_t p = argb[y * FB_W + x];
-            row[x * 3 + 0] = (uint8_t)(p);
-            row[x * 3 + 1] = (uint8_t)(p >> 8);
-            row[x * 3 + 2] = (uint8_t)(p >> 16);
+
+    uint8_t row[FB_W * 3 + 4];
+    memset(row, 0, row_bytes);
+    for (int y = rh - 1; y >= 0; y--) {
+        const uint32_t *src = &rgba[(ry + y) * stride + rx];
+        for (int x = 0; x < rw; x++) {
+            uint32_t p = src[x];
+            row[x * 3 + 0] = (uint8_t)(p >> 16); /* B */
+            row[x * 3 + 1] = (uint8_t)(p >> 8);  /* G */
+            row[x * 3 + 2] = (uint8_t)(p);       /* R */
         }
-        fwrite(row, 1, sizeof(row), fp);
+        fwrite(row, 1, row_bytes, fp);
     }
     fclose(fp);
+    return 1;
+}
+
+static void detect_crop_rect(AspectMode aspect, int *cx, int *cy, int *cw, int *ch) {
+    if (aspect == ASPECT_4_3) {
+        *cx = 0; *cy = 0; *cw = FB_W; *ch = FB_H;
+        return;
+    }
+
+    int horiz_blank = 1;
+    for (int y = 0; y < FB_H && horiz_blank; y++) {
+        const uint32_t *row = &g_rgba[y * FB_W];
+        for (int x = 0; x < 16; x++) {
+            if ((row[x] & 0x00FFFFFFU) != 0) { horiz_blank = 0; break; }
+        }
+        if (!horiz_blank) break;
+        for (int x = 304; x < FB_W; x++) {
+            if ((row[x] & 0x00FFFFFFU) != 0) { horiz_blank = 0; break; }
+        }
+    }
+
+    int bot_blank = 1;
+    for (int y = 192; y < FB_H && bot_blank; y++) {
+        const uint32_t *row = &g_rgba[y * FB_W];
+        for (int x = 0; x < FB_W; x++) {
+            if ((row[x] & 0x00FFFFFFU) != 0) { bot_blank = 0; break; }
+        }
+    }
+
+    *cx = horiz_blank ? 16 : 0;
+    *cw = horiz_blank ? 288 : FB_W;
+    *cy = 0;
+    *ch = bot_blank ? 192 : FB_H;
+}
+
+static void compute_viewport(int win_w, int win_h, int crop_w, int crop_h,
+                             AspectMode aspect, int integer_scale,
+                             int *vp_x, int *vp_y, int *vp_w, int *vp_h) {
+    if (win_w < 1) win_w = 1;
+    if (win_h < 1) win_h = 1;
+
+    if (aspect == ASPECT_STRETCH) {
+        *vp_x = 0;
+        *vp_y = 0;
+        *vp_w = win_w;
+        *vp_h = win_h;
+        return;
+    }
+
+    double target_aspect = 4.0 / 3.0;
+    if (aspect == ASPECT_CROP_4_3) {
+        target_aspect = (double)crop_w / ((double)crop_h * 1.2);
+    } else if (aspect == ASPECT_CROP_1_1) {
+        target_aspect = (double)crop_w / (double)crop_h;
+    }
+
+    if (integer_scale && crop_w > 0 && crop_h > 0) {
+        int max_kx = win_w / crop_w;
+        int max_ky = win_h / crop_h;
+        if (max_kx >= 1 && max_ky >= 1) {
+            if (aspect == ASPECT_CROP_1_1) {
+                int k = (max_kx < max_ky) ? max_kx : max_ky;
+                *vp_w = crop_w * k;
+                *vp_h = crop_h * k;
+            } else {
+                int best_kx = 1;
+                int best_ky = max_ky;
+                double best_err = 1e9;
+                for (int ky = max_ky; ky >= 1; ky--) {
+                    for (int kx = 1; kx <= max_kx; kx++) {
+                        double a = (double)(crop_w * kx) / (double)(crop_h * ky);
+                        double err = (a > target_aspect) ? (a - target_aspect) : (target_aspect - a);
+                        if (err < best_err - 1e-6) {
+                            best_err = err;
+                            best_kx = kx;
+                            best_ky = ky;
+                        }
+                    }
+                    if (best_err < 0.08) break;
+                }
+                *vp_w = crop_w * best_kx;
+                *vp_h = crop_h * best_ky;
+            }
+            *vp_x = (win_w - *vp_w) / 2;
+            *vp_y = (win_h - *vp_h) / 2;
+            return;
+        }
+    }
+
+    double win_aspect = (double)win_w / (double)win_h;
+    if (win_aspect > target_aspect) {
+        *vp_h = win_h;
+        *vp_w = (int)((double)win_h * target_aspect + 0.5);
+        if (*vp_w > win_w) *vp_w = win_w;
+    } else {
+        *vp_w = win_w;
+        *vp_h = (int)((double)win_w / target_aspect + 0.5);
+        if (*vp_h > win_h) *vp_h = win_h;
+    }
+    if (*vp_w < 1) *vp_w = 1;
+    if (*vp_h < 1) *vp_h = 1;
+    *vp_x = (win_w - *vp_w) / 2;
+    *vp_y = (win_h - *vp_h) / 2;
+}
+
+static void save_screenshot(void) {
+    int cx = 0, cy = 0, cw = FB_W, ch = FB_H;
+    detect_crop_rect(g_cfg->aspect, &cx, &cy, &cw, &ch);
+    make_dir_if_needed("screenshots");
+
+    time_t now = time(NULL);
+    struct tm *tmv = localtime(&now);
+    char path[256];
+    if (tmv) {
+        snprintf(path, sizeof(path),
+                 "screenshots/coolspot_%04d%02d%02d_%02d%02d%02d.bmp",
+                 tmv->tm_year + 1900, tmv->tm_mon + 1, tmv->tm_mday,
+                 tmv->tm_hour, tmv->tm_min, tmv->tm_sec);
+    } else {
+        snprintf(path, sizeof(path), "screenshots/coolspot_%llu.bmp",
+                 (unsigned long long)g_frame_count);
+    }
+
+    if (write_bmp_rect(path, g_rgba, FB_W, cx, cy, cw, ch)) {
+        osd_notify("Screenshot saved");
+    } else {
+        osd_notify("Screenshot failed");
+    }
 }
 
 static void render_frame(CpuState *c) {
@@ -74,29 +234,90 @@ static void render_frame(CpuState *c) {
             uint8_t r = g_pal[idx][0];
             uint8_t g = g_pal[idx][1];
             uint8_t b = g_pal[idx][2];
-            g_argb[i] = 0xFF000000U | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+            g_rgba[i] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
         }
     } else {
-        memset(g_argb, 0, sizeof(g_argb));
+        memset(g_rgba, 0, sizeof(g_rgba));
     }
 
-    if (g_ren && g_tex) {
-        SDL_UpdateTexture(g_tex, NULL, g_argb, FB_W * (int)sizeof(uint32_t));
-        SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
-        SDL_RenderClear(g_ren);
-        SDL_RenderCopy(g_ren, g_tex, NULL, NULL);
-        SDL_RenderPresent(g_ren);
+    if (g_win && (g_use_gl || (g_ren && g_tex))) {
+        uint64_t now = SDL_GetPerformanceCounter();
+        double dt = (g_last_present_tick > 0)
+                    ? (double)(now - g_last_present_tick) / (double)g_perf_freq
+                    : (1.0 / 70.0);
+        g_last_present_tick = now;
+        if (dt > 0.0001 && dt < 0.5) {
+            double inst_fps = 1.0 / dt;
+            g_fps = g_fps * 0.9 + inst_fps * 0.1;
+        }
+
+        osd_update(dt, g_fps, g_cfg->show_fps,
+                   config_filter_name(g_cfg->filter),
+                   config_aspect_name(g_cfg->aspect),
+                   g_cfg->integer_scale);
+
+        int cx = 0, cy = 0, cw = FB_W, ch = FB_H;
+        detect_crop_rect(g_cfg->aspect, &cx, &cy, &cw, &ch);
+
+        int win_w = 0, win_h = 0;
+        if (g_use_gl) {
+            SDL_GL_GetDrawableSize(g_win, &win_w, &win_h);
+        } else {
+            SDL_GetRendererOutputSize(g_ren, &win_w, &win_h);
+        }
+
+        int vp_x = 0, vp_y = 0, vp_w = win_w, vp_h = win_h;
+        compute_viewport(win_w, win_h, cw, ch, g_cfg->aspect, g_cfg->integer_scale,
+                         &vp_x, &vp_y, &vp_w, &vp_h);
+
+        int osd_w = 0, osd_h = 0;
+        const uint32_t *osd_px = osd_get_pixels(&osd_w, &osd_h);
+        int osd_vis = osd_is_visible();
+        int osd_dirty = osd_consume_dirty();
+
+        if (g_use_gl) {
+            gl_renderer_present(g_rgba, FB_W, FB_H,
+                                cx, cy, cw, ch,
+                                win_w, win_h,
+                                vp_x, vp_y, vp_w, vp_h,
+                                g_cfg->filter,
+                                osd_px, osd_w, osd_h,
+                                osd_dirty, osd_vis);
+            SDL_GL_SwapWindow(g_win);
+        } else {
+            int want_linear = (g_cfg->filter != FILTER_NEAREST) ? 1 : 0;
+            if (want_linear != g_sdl_tex_filter) {
+                g_sdl_tex_filter = want_linear;
+                SDL_SetTextureScaleMode(g_tex, want_linear ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+            }
+            SDL_UpdateTexture(g_tex, NULL, g_rgba, FB_W * (int)sizeof(uint32_t));
+            SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+            SDL_RenderClear(g_ren);
+
+            SDL_Rect src = { cx, cy, cw, ch };
+            SDL_Rect dst = { vp_x, vp_y, vp_w, vp_h };
+            SDL_RenderCopy(g_ren, g_tex, &src, &dst);
+
+            if (osd_vis && g_osd_tex) {
+                if (osd_dirty) {
+                    SDL_UpdateTexture(g_osd_tex, NULL, osd_px, osd_w * (int)sizeof(uint32_t));
+                }
+                SDL_RenderCopy(g_ren, g_osd_tex, NULL, NULL);
+            }
+
+            SDL_RenderPresent(g_ren);
+        }
     }
 
     if (g_dump_prefix) {
-        /* Capture key frames during smoke test */
+        /* Capture key frames during smoke test at full 320x200 */
         if (g_frame_count == 20 || g_frame_count == 180 || g_frame_count == 360 ||
             g_frame_count == 500 || g_frame_count == 1100 || g_frame_count == 2500 ||
             g_frame_count == 2800 || g_frame_count == 3100 ||
             g_frame_count == (uint64_t)g_smoke_frames - 1) {
             char path[1024];
             snprintf(path, sizeof(path), "%s_%04llu.bmp", g_dump_prefix, (unsigned long long)g_frame_count);
-            write_bmp_320x200(path, g_argb);
+            write_bmp_rect(path, g_rgba, FB_W, 0, 0, FB_W, FB_H);
         }
     }
 }
@@ -147,7 +368,72 @@ static void inject_smoke_inputs(CpuState *c, uint64_t f) {
 static void toggle_fullscreen(void) {
     if (!g_win) return;
     g_fullscreen = !g_fullscreen;
+    g_cfg->fullscreen = g_fullscreen;
+    g_cfg->dirty = 1;
     SDL_SetWindowFullscreen(g_win, g_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    osd_notify("Fullscreen: %s", g_fullscreen ? "ON" : "OFF");
+}
+
+static int handle_hotkey_event(const SDL_Event *ev) {
+    if (ev->type != SDL_KEYDOWN && ev->type != SDL_KEYUP) return 0;
+
+    SDL_Keycode sym = ev->key.keysym.sym;
+    uint16_t mod = ev->key.keysym.mod;
+
+    if (sym == SDLK_RETURN && (mod & KMOD_ALT)) {
+        if (ev->type == SDL_KEYDOWN && !ev->key.repeat) toggle_fullscreen();
+        return 1;
+    }
+
+    switch (sym) {
+        case SDLK_F11:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) toggle_fullscreen();
+            return 1;
+        case SDLK_F2:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                g_cfg->filter = (VideoFilter)((g_cfg->filter + 1) % FILTER_COUNT);
+                g_cfg->dirty = 1;
+                osd_notify("Filter: %s", config_filter_name(g_cfg->filter));
+            }
+            return 1;
+        case SDLK_F3:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                g_cfg->aspect = (AspectMode)((g_cfg->aspect + 1) % ASPECT_COUNT);
+                g_cfg->dirty = 1;
+                osd_notify("Aspect: %s", config_aspect_name(g_cfg->aspect));
+            }
+            return 1;
+        case SDLK_F4:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                g_cfg->integer_scale = !g_cfg->integer_scale;
+                g_cfg->dirty = 1;
+                osd_notify("Integer Scale: %s", g_cfg->integer_scale ? "ON" : "OFF");
+            }
+            return 1;
+        case SDLK_F7:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                g_cfg->show_fps = !g_cfg->show_fps;
+                g_cfg->dirty = 1;
+                osd_notify("FPS Counter: %s", g_cfg->show_fps ? "ON" : "OFF");
+            }
+            return 1;
+        case SDLK_F10:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                g_cfg->filter = FILTER_SHARP_BILINEAR;
+                g_cfg->aspect = ASPECT_4_3;
+                g_cfg->integer_scale = 0;
+                g_cfg->dirty = 1;
+                osd_notify("Defaults: Sharp Bilinear | 4:3 Full");
+            }
+            return 1;
+        case SDLK_F12:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                save_screenshot();
+            }
+            return 1;
+        default:
+            return 0;
+    }
 }
 
 static void step_frame(CpuState *c, int wait_vsync) {
@@ -196,9 +482,7 @@ static void step_frame(CpuState *c, int wait_vsync) {
             c->running = 0;
             return;
         }
-        if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_RETURN &&
-            (ev.key.keysym.mod & KMOD_ALT)) {
-            toggle_fullscreen();
+        if (handle_hotkey_event(&ev)) {
             continue;
         }
         input_handle_sdl_event(c, &ev);
@@ -212,14 +496,26 @@ static void step_frame(CpuState *c, int wait_vsync) {
     render_frame(c);
 }
 
-void video_init(int scale, int fullscreen, int smoke_frames, const char *dump_prefix) {
-    g_fullscreen = fullscreen;
+void video_init(RemasterConfig *cfg, int smoke_frames, const char *dump_prefix) {
+    if (!cfg) {
+        config_set_defaults(&g_default_cfg);
+        g_cfg = &g_default_cfg;
+    } else {
+        g_cfg = cfg;
+    }
+
+    g_fullscreen = g_cfg->fullscreen;
     g_smoke_frames = smoke_frames;
     g_dump_prefix = dump_prefix;
     g_perf_freq = SDL_GetPerformanceFrequency();
     g_last_frame_tick = SDL_GetPerformanceCounter();
+    g_last_present_tick = 0;
+    g_fps = 70.0;
+    g_use_gl = 0;
+    g_sdl_tex_filter = -1;
     memset(g_pal, 0, sizeof(g_pal));
     memset(g_crtc_regs, 0, sizeof(g_crtc_regs));
+    osd_init();
 
     if (smoke_frames > 0) {
         return; /* Pure headless offscreen mode */
@@ -230,29 +526,61 @@ void video_init(int scale, int fullscreen, int smoke_frames, const char *dump_pr
         return;
     }
 
+    int scale = g_cfg->scale;
+    if (scale < 1) scale = 1;
+    if (scale > 8) scale = 8;
     int w = 320 * scale;
-    int h = 240 * scale; /* 4:3 aspect ratio */
-    uint32_t flags = SDL_WINDOW_RESIZABLE | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-    g_win = SDL_CreateWindow("Cool Spot", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags);
+    int h = 240 * scale;
+    uint32_t base_flags = SDL_WINDOW_RESIZABLE | (g_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+
+    if (g_cfg->use_opengl) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+
+        g_win = SDL_CreateWindow("Cool Spot", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                 w, h, base_flags | SDL_WINDOW_OPENGL);
+        if (g_win && gl_renderer_init(g_win, g_cfg->vsync)) {
+            g_use_gl = 1;
+            return;
+        }
+
+        fprintf(stderr, "OpenGL 3.3 unavailable, falling back to SDL2 renderer\n");
+        if (g_win) {
+            SDL_DestroyWindow(g_win);
+            g_win = NULL;
+        }
+    }
+
+    g_win = SDL_CreateWindow("Cool Spot", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, base_flags);
     if (!g_win) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         return;
     }
-    g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    uint32_t ren_flags = SDL_RENDERER_ACCELERATED | (g_cfg->vsync ? SDL_RENDERER_PRESENTVSYNC : 0);
+    g_ren = SDL_CreateRenderer(g_win, -1, ren_flags);
     if (!g_ren) {
         g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
     }
     if (g_ren) {
-        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
-        SDL_RenderSetLogicalSize(g_ren, 320, 240);
-        g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, FB_W, FB_H);
+        g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, FB_W, FB_H);
+        g_osd_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, OSD_W, OSD_H);
+        if (g_osd_tex) {
+            SDL_SetTextureBlendMode(g_osd_tex, SDL_BLENDMODE_BLEND);
+        }
     }
 }
 
 void video_shutdown(void) {
-    if (g_tex) { SDL_DestroyTexture(g_tex); g_tex = NULL; }
-    if (g_ren) { SDL_DestroyRenderer(g_ren); g_ren = NULL; }
-    if (g_win) { SDL_DestroyWindow(g_win); g_win = NULL; }
+    if (g_use_gl) {
+        gl_renderer_shutdown();
+        g_use_gl = 0;
+    }
+    if (g_osd_tex) { SDL_DestroyTexture(g_osd_tex); g_osd_tex = NULL; }
+    if (g_tex)     { SDL_DestroyTexture(g_tex);     g_tex = NULL; }
+    if (g_ren)     { SDL_DestroyRenderer(g_ren);    g_ren = NULL; }
+    if (g_win)     { SDL_DestroyWindow(g_win);      g_win = NULL; }
 }
 
 void video_set_mode(uint8_t mode) {

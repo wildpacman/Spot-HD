@@ -2,8 +2,9 @@
 #define COOLSPOT_VIDEO_H
 
 #include "cpu.h"
+#include "config.h"
 
-void video_init(int scale, int fullscreen, int smoke_frames, const char *dump_prefix);
+void video_init(RemasterConfig *cfg, int smoke_frames, const char *dump_prefix);
 void video_shutdown(void);
 
 void video_set_mode(uint8_t mode);

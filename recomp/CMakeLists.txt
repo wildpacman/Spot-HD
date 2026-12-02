@@ -9,6 +9,9 @@ find_package(SDL2 REQUIRED)
 file(GLOB RECOMP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/*.c")
 set(RUNTIME_SOURCES
     src/runtime/main.c
+    src/runtime/config.c
+    src/runtime/osd.c
+    src/runtime/gl_renderer.c
     src/runtime/dos_bios.c
     src/runtime/opl2.c
     src/runtime/audio.c
@@ -18,7 +21,12 @@ set(RUNTIME_SOURCES
 
 add_executable(coolspot ${RUNTIME_SOURCES} ${RECOMP_SOURCES})
 target_include_directories(coolspot PRIVATE ${SDL2_INCLUDE_DIRS} src/runtime src/recomp)
-target_link_libraries(coolspot PRIVATE ${SDL2_LIBRARIES} m)
+if(WIN32 OR MINGW)
+    target_link_libraries(coolspot PRIVATE ${SDL2_LIBRARIES} opengl32 m)
+else()
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(coolspot PRIVATE ${SDL2_LIBRARIES} OpenGL::GL m)
+endif()
 
 if(MINGW)
     target_link_options(coolspot PRIVATE -static-libgcc)

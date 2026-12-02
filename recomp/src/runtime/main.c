@@ -1,5 +1,7 @@
 #include "cpu.h"
 #include "dos_bios.h"
+#include "config.h"
+#include "gl_renderer.h"
 #include "video.h"
 #include "audio.h"
 #include "input.h"
@@ -73,46 +75,98 @@ static int load_mz_into_mem(CpuState *c, const char *path, uint16_t load_seg) {
 }
 
 static void print_usage(void) {
-    printf("Cool Spot Native Recompilation (x86-16/386 -> C99 + SDL2)\n");
+    printf("Cool Spot Native Recompilation (x86-16/386 -> C99 + SDL2 + OpenGL 3.3)\n");
     printf("Usage: coolspot [options]\n");
     printf("  --data <dir>         Directory containing original game files (ZX.BUM, MUS.BUM, etc.)\n");
+    printf("  --config <path>      Configuration INI path (default: coolspot.ini)\n");
     printf("  --mrpink             Enable original 'mrpink' cheat mode\n");
-    printf("  --scale <N>          Window scale factor (default: 3 -> 960x720 4:3)\n");
+    printf("  --scale <N>          Window scale factor 1..8 (default: 3 -> 960x720)\n");
     printf("  --fullscreen         Start in fullscreen mode\n");
+    printf("  --filter <mode>      Video filter: nearest, sharp, xbrz, crt\n");
+    printf("  --aspect <mode>      Aspect mode: crop43, 43, crop11, stretch\n");
+    printf("  --integer-scale      Snap viewport to integer pixel multiples\n");
+    printf("  --no-gl              Disable OpenGL 3.3 shaders and use SDL2 renderer\n");
+    printf("  --show-fps           Show top-right FPS & video mode HUD\n");
     printf("  --mute               Disable audio output\n");
     printf("  --smoke-test <N>     Run N frames headless with scripted input and exit\n");
     printf("  --dump-bmp <prefix>  Save key 320x200 BMP frames during smoke test\n");
+    printf("  --test-shaders       Verify OpenGL 3.3 context & all GLSL shaders and exit\n");
+    printf("\nHotkeys:\n");
+    printf("  F2                   Cycle video filter (Nearest / Sharp Bilinear / xBRZ HD / CRT)\n");
+    printf("  F3                   Cycle aspect ratio (4:3 Crop / 4:3 Full / 1:1 Crop / Stretch)\n");
+    printf("  F4                   Toggle integer scaling\n");
+    printf("  F7                   Toggle FPS counter overlay\n");
+    printf("  F10                  Reset video filter & aspect to defaults\n");
+    printf("  F11 / Alt+Enter      Toggle fullscreen\n");
+    printf("  F12                  Save screenshot BMP to screenshots/\n");
 }
 
 int main(int argc, char **argv) {
     const char *data_dir = NULL;
+    const char *config_path = "coolspot.ini";
     int mrpink = 0;
-    int scale = 3;
-    int fullscreen = 0;
-    int mute = 0;
     int smoke_frames = 0;
     const char *dump_prefix = NULL;
 
+    /* Pre-scan for --help, --test-shaders, and --config */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage();
+            return 0;
+        } else if (strcmp(argv[i], "--test-shaders") == 0) {
+            int rc = gl_renderer_selftest();
+            SDL_Quit();
+            return rc;
+        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            config_path = argv[++i];
+        }
+    }
+
+    RemasterConfig cfg;
+    config_set_defaults(&cfg);
+    int had_config_file = config_load(&cfg, config_path);
+
+    /* CLI flags override INI values without marking cfg.dirty */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
             data_dir = argv[++i];
+        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            i++;
         } else if (strcmp(argv[i], "--mrpink") == 0) {
             mrpink = 1;
         } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
-            scale = atoi(argv[++i]);
-            if (scale < 1) scale = 1;
-            if (scale > 8) scale = 8;
+            int s = atoi(argv[++i]);
+            if (s < 1) s = 1;
+            if (s > 8) s = 8;
+            cfg.scale = s;
         } else if (strcmp(argv[i], "--fullscreen") == 0) {
-            fullscreen = 1;
+            cfg.fullscreen = 1;
+        } else if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            VideoFilter f;
+            if (config_parse_filter(argv[++i], &f)) {
+                cfg.filter = f;
+            } else {
+                fprintf(stderr, "Unknown --filter value: %s\n", argv[i]);
+            }
+        } else if (strcmp(argv[i], "--aspect") == 0 && i + 1 < argc) {
+            AspectMode a;
+            if (config_parse_aspect(argv[++i], &a)) {
+                cfg.aspect = a;
+            } else {
+                fprintf(stderr, "Unknown --aspect value: %s\n", argv[i]);
+            }
+        } else if (strcmp(argv[i], "--integer-scale") == 0) {
+            cfg.integer_scale = 1;
+        } else if (strcmp(argv[i], "--no-gl") == 0) {
+            cfg.use_opengl = 0;
+        } else if (strcmp(argv[i], "--show-fps") == 0) {
+            cfg.show_fps = 1;
         } else if (strcmp(argv[i], "--mute") == 0) {
-            mute = 1;
+            cfg.mute = 1;
         } else if (strcmp(argv[i], "--smoke-test") == 0 && i + 1 < argc) {
             smoke_frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--dump-bmp") == 0 && i + 1 < argc) {
             dump_prefix = argv[++i];
-        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            print_usage();
-            return 0;
         }
     }
 
@@ -171,8 +225,8 @@ int main(int argc, char **argv) {
     cpu.intf = 1;
 
     dos_init(data_dir);
-    video_init(scale, fullscreen, smoke_frames, dump_prefix);
-    audio_init(mute, smoke_frames > 0);
+    video_init(&cfg, smoke_frames, dump_prefix);
+    audio_init(cfg.mute, smoke_frames > 0);
     input_init(smoke_frames > 0);
 
     zx_run(&cpu, 0x0100);
@@ -183,21 +237,26 @@ int main(int argc, char **argv) {
                cpu.fault_ip,
                (unsigned long long)audio_get_opl_writes(),
                (unsigned long long)audio_get_voc_plays());
-    } else if (cpu.fault_ip != 0) {
-        char msg[512];
-        snprintf(msg, sizeof(msg),
-                 "Uncompiled ZX target CS:0x%04X (from 0x%04X)\n"
-                 "AX=%04X BX=%04X CX=%04X DX=%04X SI=%04X DI=%04X BP=%04X SP=%04X\n"
-                 "CS=%04X DS=%04X ES=%04X SS=%04X\n",
-                 cpu.fault_ip, cpu.last_ip,
-                 cpu.ax, cpu.bx, cpu.cx, cpu.dx, cpu.si, cpu.di, cpu.bp, cpu.sp,
-                 cpu.cs, cpu.ds, cpu.es, cpu.ss);
-        FILE *efp = fopen("coolspot_error.log", "w");
-        if (efp) {
-            fputs(msg, efp);
-            fclose(efp);
+    } else {
+        if (cfg.dirty || !had_config_file) {
+            config_save(&cfg, config_path);
         }
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Cool Spot - Recompilation Fault", msg, NULL);
+        if (cpu.fault_ip != 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg),
+                     "Uncompiled ZX target CS:0x%04X (from 0x%04X)\n"
+                     "AX=%04X BX=%04X CX=%04X DX=%04X SI=%04X DI=%04X BP=%04X SP=%04X\n"
+                     "CS=%04X DS=%04X ES=%04X SS=%04X\n",
+                     cpu.fault_ip, cpu.last_ip,
+                     cpu.ax, cpu.bx, cpu.cx, cpu.dx, cpu.si, cpu.di, cpu.bp, cpu.sp,
+                     cpu.cs, cpu.ds, cpu.es, cpu.ss);
+            FILE *efp = fopen("coolspot_error.log", "w");
+            if (efp) {
+                fputs(msg, efp);
+                fclose(efp);
+            }
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Cool Spot - Recompilation Fault", msg, NULL);
+        }
     }
 
     input_shutdown();
