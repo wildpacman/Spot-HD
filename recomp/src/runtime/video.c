@@ -417,6 +417,59 @@ static int handle_hotkey_event(const SDL_Event *ev) {
                 osd_notify("FPS Counter: %s", g_cfg->show_fps ? "ON" : "OFF");
             }
             return 1;
+        case SDLK_F6:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                if (g_cfg->remaster_audio && g_cfg->opl_stereo) {
+                    g_cfg->opl_stereo = 0;
+                } else if (g_cfg->remaster_audio && !g_cfg->opl_stereo) {
+                    g_cfg->remaster_audio = 0;
+                    g_cfg->opl_stereo = 0;
+                } else {
+                    g_cfg->remaster_audio = 1;
+                    g_cfg->opl_stereo = 1;
+                }
+                g_cfg->dirty = 1;
+                audio_apply_config();
+                osd_notify("Audio: %s", audio_mode_name(g_cfg));
+            }
+            return 1;
+        case SDLK_F8:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                g_cfg->mute = !g_cfg->mute;
+                g_cfg->dirty = 1;
+                audio_apply_config();
+                osd_notify("Audio: %s", g_cfg->mute ? "MUTED" : "UNMUTED");
+            }
+            return 1;
+        case SDLK_MINUS:
+        case SDLK_EQUALS:
+            if (ev->type == SDL_KEYDOWN) {
+                int delta = (sym == SDLK_EQUALS) ? 10 : -10;
+                if (mod & KMOD_SHIFT) {
+                    int v = g_cfg->music_vol + delta;
+                    if (v < 0) v = 0; else if (v > 100) v = 100;
+                    g_cfg->music_vol = v;
+                    g_cfg->dirty = 1;
+                    audio_apply_config();
+                    osd_notify("Music Vol: %d%%", g_cfg->music_vol);
+                } else if (mod & KMOD_CTRL) {
+                    int v = g_cfg->sfx_vol + delta;
+                    if (v < 0) v = 0; else if (v > 100) v = 100;
+                    g_cfg->sfx_vol = v;
+                    g_cfg->dirty = 1;
+                    audio_apply_config();
+                    osd_notify("SFX Vol: %d%%", g_cfg->sfx_vol);
+                } else {
+                    int v = g_cfg->master_vol + delta;
+                    if (v < 0) v = 0; else if (v > 100) v = 100;
+                    g_cfg->master_vol = v;
+                    if (delta > 0 && g_cfg->mute) g_cfg->mute = 0;
+                    g_cfg->dirty = 1;
+                    audio_apply_config();
+                    osd_notify("Master Vol: %d%%", g_cfg->master_vol);
+                }
+            }
+            return 1;
         case SDLK_F10:
             if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
                 g_cfg->filter = FILTER_SHARP_BILINEAR;

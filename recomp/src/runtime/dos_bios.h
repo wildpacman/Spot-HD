@@ -13,5 +13,6 @@ void io_out8(CpuState *c, uint16_t port, uint8_t val);
 void io_out16(CpuState *c, uint16_t port, uint16_t val);
 
 void ctvoice_call(CpuState *c);
+const char *dos_get_current_ems_xed_name(void);
 
 #endif

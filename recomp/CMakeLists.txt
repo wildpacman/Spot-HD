@@ -14,6 +14,7 @@ set(RUNTIME_SOURCES
     src/runtime/gl_renderer.c
     src/runtime/dos_bios.c
     src/runtime/opl2.c
+    src/runtime/audio_ext.c
     src/runtime/audio.c
     src/runtime/video.c
     src/runtime/input.c

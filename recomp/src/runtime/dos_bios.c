@@ -29,6 +29,10 @@ static uint8_t g_ems_pages[EMS_MAX_PAGES][EMS_PAGE_SIZE];
 static int16_t g_ems_phys_map[4] = {-1, -1, -1, -1};
 static uint16_t g_ems_allocated = 0;
 
+/* .XED filename tracking per EMS logical page for HD SFX lookup */
+static char g_last_opened_xed[64] = "";
+static char g_ems_page_xed[EMS_MAX_PAGES][64];
+
 static void read_dos_asciiz(CpuState *c, uint16_t seg, uint16_t off, char *out, size_t cap) {
     size_t i = 0;
     while (i + 1 < cap) {
@@ -91,6 +95,8 @@ void dos_init(const char *data_dir) {
     memset(g_ems_pages, 0, sizeof(g_ems_pages));
     for (int i = 0; i < 4; i++) g_ems_phys_map[i] = -1;
     g_ems_allocated = 0;
+    g_last_opened_xed[0] = '\0';
+    memset(g_ems_page_xed, 0, sizeof(g_ems_page_xed));
     g_heap_top = HEAP_START_SEG;
 }
 
@@ -176,6 +182,27 @@ static void handle_int21(CpuState *c) {
                 g_files[slot] = fp;
                 c->cf = 0;
                 c->ax = (uint16_t)slot;
+
+                /* Extract lowercase stem if opening a .XED sound file */
+                const char *base = name;
+                const char *s1 = strrchr(name, '\\');
+                const char *s2 = strrchr(name, '/');
+                if (s1 && s1 + 1 > base) base = s1 + 1;
+                if (s2 && s2 + 1 > base) base = s2 + 1;
+                size_t blen = strlen(base);
+                if (blen > 4 && tolower((unsigned char)base[blen - 4]) == '.' &&
+                    tolower((unsigned char)base[blen - 3]) == 'x' &&
+                    tolower((unsigned char)base[blen - 2]) == 'e' &&
+                    tolower((unsigned char)base[blen - 1]) == 'd') {
+                    size_t stem_len = blen - 4;
+                    if (stem_len >= sizeof(g_last_opened_xed)) {
+                        stem_len = sizeof(g_last_opened_xed) - 1;
+                    }
+                    for (size_t k = 0; k < stem_len; k++) {
+                        g_last_opened_xed[k] = (char)tolower((unsigned char)base[k]);
+                    }
+                    g_last_opened_xed[stem_len] = '\0';
+                }
             }
             break;
         }
@@ -211,6 +238,27 @@ static void handle_int21(CpuState *c) {
                 g_files[slot] = fp;
                 c->cf = 0;
                 c->ax = (uint16_t)slot;
+
+                /* Extract lowercase stem if opening a .XED sound file */
+                const char *base = name;
+                const char *s1 = strrchr(name, '\\');
+                const char *s2 = strrchr(name, '/');
+                if (s1 && s1 + 1 > base) base = s1 + 1;
+                if (s2 && s2 + 1 > base) base = s2 + 1;
+                size_t blen = strlen(base);
+                if (blen > 4 && tolower((unsigned char)base[blen - 4]) == '.' &&
+                    tolower((unsigned char)base[blen - 3]) == 'x' &&
+                    tolower((unsigned char)base[blen - 2]) == 'e' &&
+                    tolower((unsigned char)base[blen - 1]) == 'd') {
+                    size_t stem_len = blen - 4;
+                    if (stem_len >= sizeof(g_last_opened_xed)) {
+                        stem_len = sizeof(g_last_opened_xed) - 1;
+                    }
+                    for (size_t k = 0; k < stem_len; k++) {
+                        g_last_opened_xed[k] = (char)tolower((unsigned char)base[k]);
+                    }
+                    g_last_opened_xed[stem_len] = '\0';
+                }
             }
             break;
         }
@@ -368,6 +416,11 @@ static void handle_int67(CpuState *c) {
                 ems_map_page(c, phys, -1);
                 c->ah = 0;
             } else if (c->bx < g_ems_allocated) {
+                if (phys == 0 && g_last_opened_xed[0] != '\0') {
+                    snprintf(g_ems_page_xed[c->bx], sizeof(g_ems_page_xed[c->bx]),
+                             "%s", g_last_opened_xed);
+                    g_last_opened_xed[0] = '\0';
+                }
                 ems_map_page(c, phys, (int16_t)c->bx);
                 c->ah = 0;
             } else {
@@ -464,4 +517,12 @@ void io_out16(CpuState *c, uint16_t port, uint16_t val) {
 
 void ctvoice_call(CpuState *c) {
     audio_ctvoice_call(c);
+}
+
+const char *dos_get_current_ems_xed_name(void) {
+    int16_t log_page = g_ems_phys_map[0];
+    if (log_page >= 0 && log_page < EMS_MAX_PAGES && g_ems_page_xed[log_page][0] != '\0') {
+        return g_ems_page_xed[log_page];
+    }
+    return NULL;
 }

@@ -88,14 +88,25 @@ static void print_usage(void) {
     printf("  --no-gl              Disable OpenGL 3.3 shaders and use SDL2 renderer\n");
     printf("  --show-fps           Show top-right FPS & video mode HUD\n");
     printf("  --mute               Disable audio output\n");
+    printf("  --master-vol <0-100> Set master audio volume\n");
+    printf("  --music-vol <0-100>  Set music volume\n");
+    printf("  --sfx-vol <0-100>    Set SFX volume\n");
+    printf("  --audio-mode <mode>  Audio mode: stereo, mono, classic\n");
     printf("  --smoke-test <N>     Run N frames headless with scripted input and exit\n");
     printf("  --dump-bmp <prefix>  Save key 320x200 BMP frames during smoke test\n");
     printf("  --test-shaders       Verify OpenGL 3.3 context & all GLSL shaders and exit\n");
+    printf("  --test-audio         Verify YM3812, 8-voice SFX & WAV remaster pipeline and exit\n");
+    printf("\nExternal Audio Overrides (optional):\n");
+    printf("  remaster/music/track_NN.wav   Replace OPL2 music track NN (00..23)\n");
+    printf("  remaster/sfx/<name>.wav       Replace CT-VOICE SFX (e.g. jump.wav, spotyeah.wav)\n");
     printf("\nHotkeys:\n");
     printf("  F2                   Cycle video filter (Nearest / Sharp Bilinear / xBRZ HD / CRT)\n");
     printf("  F3                   Cycle aspect ratio (4:3 Crop / 4:3 Full / 1:1 Crop / Stretch)\n");
     printf("  F4                   Toggle integer scaling\n");
+    printf("  F6                   Cycle audio mode (Remaster Stereo / Remaster Mono / Classic AdLib)\n");
     printf("  F7                   Toggle FPS counter overlay\n");
+    printf("  F8                   Toggle mute\n");
+    printf("  - / =                Master volume -/+ 10%% (Shift: Music, Ctrl: SFX)\n");
     printf("  F10                  Reset video filter & aspect to defaults\n");
     printf("  F11 / Alt+Enter      Toggle fullscreen\n");
     printf("  F12                  Save screenshot BMP to screenshots/\n");
@@ -115,6 +126,10 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--test-shaders") == 0) {
             int rc = gl_renderer_selftest();
+            SDL_Quit();
+            return rc;
+        } else if (strcmp(argv[i], "--test-audio") == 0) {
+            int rc = audio_selftest();
             SDL_Quit();
             return rc;
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -163,6 +178,32 @@ int main(int argc, char **argv) {
             cfg.show_fps = 1;
         } else if (strcmp(argv[i], "--mute") == 0) {
             cfg.mute = 1;
+        } else if (strcmp(argv[i], "--master-vol") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v < 0) v = 0; else if (v > 100) v = 100;
+            cfg.master_vol = v;
+        } else if (strcmp(argv[i], "--music-vol") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v < 0) v = 0; else if (v > 100) v = 100;
+            cfg.music_vol = v;
+        } else if (strcmp(argv[i], "--sfx-vol") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v < 0) v = 0; else if (v > 100) v = 100;
+            cfg.sfx_vol = v;
+        } else if (strcmp(argv[i], "--audio-mode") == 0 && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (strcmp(m, "classic") == 0) {
+                cfg.remaster_audio = 0;
+                cfg.opl_stereo = 0;
+            } else if (strcmp(m, "mono") == 0) {
+                cfg.remaster_audio = 1;
+                cfg.opl_stereo = 0;
+            } else if (strcmp(m, "stereo") == 0) {
+                cfg.remaster_audio = 1;
+                cfg.opl_stereo = 1;
+            } else {
+                fprintf(stderr, "Unknown --audio-mode value: %s\n", m);
+            }
         } else if (strcmp(argv[i], "--smoke-test") == 0 && i + 1 < argc) {
             smoke_frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--dump-bmp") == 0 && i + 1 < argc) {
@@ -226,7 +267,7 @@ int main(int argc, char **argv) {
 
     dos_init(data_dir);
     video_init(&cfg, smoke_frames, dump_prefix);
-    audio_init(cfg.mute, smoke_frames > 0);
+    audio_init(&cfg, data_dir, smoke_frames > 0);
     input_init(smoke_frames > 0);
 
     zx_run(&cpu, 0x0100);

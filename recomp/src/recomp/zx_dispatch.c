@@ -1,5 +1,6 @@
 #include "recomp.h"
 #include "../runtime/video.h"
+#include "../runtime/audio.h"
 #include <stdio.h>
 
 static inline uint16_t zx_step_chunk(CpuState *c, uint16_t ip, uint16_t last_ip) {
@@ -3182,6 +3183,7 @@ void zx_invoke_irq0(CpuState *c) {
 
 void mus_int88(CpuState *c) {
     c->fault_ip = 0;
+    audio_mus_int88_pre(c);
     uint16_t saved_cs = c->cs;
     uint8_t saved_running = c->running;
     c->cs = MUS_SEG;
@@ -3198,4 +3200,5 @@ void mus_int88(CpuState *c) {
     }
     c->cs = saved_cs;
     c->running = saved_running;
+    audio_mus_int88_post(c);
 }
