@@ -18,6 +18,9 @@ static int           g_stage_count = 0;
 static int           g_in_wait = 0;
 static int           g_wait_allow_interp = 0;
 static int           g_verify_mode = 0;
+static int           g_verify_widescreen = 0;
+static int           g_smoke_mode = 0;
+static int           g_wide_target_w = SCENE_VP_W;
 
 static uint64_t      g_verify_frames = 0;
 static uint64_t      g_verify_mismatch_frames = 0;
@@ -25,6 +28,14 @@ static uint64_t      g_verify_mismatch_pixels = 0;
 static uint64_t      g_verify_mid_candidates = 0;
 static uint64_t      g_verify_mid_distinct = 0;
 static int           g_verify_logs = 0;
+
+static uint64_t      g_ws_frames_43 = 0;
+static uint64_t      g_ws_frames_wide = 0;
+static uint64_t      g_ws_margin_nonblack = 0;
+static uint64_t      g_ws_hud_nonblack = 0;
+static uint16_t      g_ws_max_active_objs = 0;
+static int           g_ws_last_wide_w = 0;
+static int           g_ws_last_wide_h = 0;
 
 static int16_t round_lerp_i16(int16_t a, int16_t b, double alpha) {
     if (a == b) return b;
@@ -57,6 +68,20 @@ static int32_t abs_i32(int32_t v) {
     return (v < 0) ? -v : v;
 }
 
+static double compute_wide_cam_x_f(double cam_x_f, int16_t cam_min_x, int16_t cam_max_x, int vp_w) {
+    if (vp_w <= SCENE_VP_W) return cam_x_f;
+    double world_left = (double)cam_min_x;
+    double world_right = (double)cam_max_x + (double)SCENE_VP_W;
+    double max_wide_x = world_right - (double)vp_w;
+    if (max_wide_x < world_left) {
+        return world_left - ((double)vp_w - (world_right - world_left)) * 0.5;
+    }
+    double wide_x = cam_x_f - (double)((vp_w - SCENE_VP_W) / 2);
+    if (wide_x < world_left) wide_x = world_left;
+    if (wide_x > max_wide_x) wide_x = max_wide_x;
+    return wide_x;
+}
+
 static int snapshots_continuous(const SceneSnapshot *p, const SceneSnapshot *c) {
     if (!p->valid || !c->valid) return 0;
     if (p->mode != c->mode) return 0;
@@ -68,7 +93,7 @@ static int snapshots_continuous(const SceneSnapshot *p, const SceneSnapshot *c) 
     return 1;
 }
 
-void scene_init(int verify_mode) {
+void scene_init(int verify_mode, int verify_widescreen) {
     memset(&g_prev, 0, sizeof(g_prev));
     memset(&g_curr, 0, sizeof(g_curr));
     memset(&g_prev2, 0, sizeof(g_prev2));
@@ -77,6 +102,8 @@ void scene_init(int verify_mode) {
     g_in_wait = 0;
     g_wait_allow_interp = 0;
     g_verify_mode = verify_mode ? 1 : 0;
+    g_verify_widescreen = verify_widescreen ? 1 : 0;
+    g_wide_target_w = SCENE_VP_W;
 
     g_verify_frames = 0;
     g_verify_mismatch_frames = 0;
@@ -84,6 +111,24 @@ void scene_init(int verify_mode) {
     g_verify_mid_candidates = 0;
     g_verify_mid_distinct = 0;
     g_verify_logs = 0;
+
+    g_ws_frames_43 = 0;
+    g_ws_frames_wide = 0;
+    g_ws_margin_nonblack = 0;
+    g_ws_hud_nonblack = 0;
+    g_ws_max_active_objs = 0;
+    g_ws_last_wide_w = 0;
+    g_ws_last_wide_h = 0;
+}
+
+void scene_set_widescreen_width(int target_vp_w) {
+    if (target_vp_w < SCENE_VP_W) target_vp_w = SCENE_VP_W;
+    if (target_vp_w > SCENE_MAX_VP_W) target_vp_w = SCENE_MAX_VP_W;
+    g_wide_target_w = target_vp_w;
+}
+
+void scene_set_smoke_mode(int smoke_mode) {
+    g_smoke_mode = smoke_mode ? 1 : 0;
 }
 
 void scene_on_sprite_clear(void) {
@@ -155,7 +200,7 @@ static void capture_player(const CpuState *c, SceneMode mode, int16_t cam_y, Sce
 }
 
 static void render_parallax(const CpuState *c, const SceneSnapshot *curr,
-                            int16_t px_x, int16_t px_y,
+                            int32_t px_x, int32_t px_y,
                             uint8_t *dst, int vp_w, int vp_h) {
     if ((int16_t)curr->theme >= 7) {
         memset(dst, 0x40, (size_t)vp_w * (size_t)vp_h);
@@ -171,20 +216,24 @@ static void render_parallax(const CpuState *c, const SceneSnapshot *curr,
     int32_t ty0 = floor_div16(px_y);
     int32_t ty1 = floor_div16(px_y + vp_h - 1);
     int32_t stride_bytes = (int32_t)curr->pmap_stride;
+    int32_t pat_cols = stride_bytes / 4;
+    int32_t pat_rows = (int32_t)curr->pmap_rows / 2;
 
     for (int32_t ty = ty0; ty <= ty1; ty++) {
-        int32_t sy = ty * 16 - (int32_t)px_y;
+        int32_t sy = ty * 16 - px_y;
         int32_t r0 = (sy < 0) ? -sy : 0;
         int32_t r1 = (sy + 16 > vp_h) ? (vp_h - sy) : 16;
         if (r0 >= r1) continue;
+        int32_t wty = (pat_rows > 0) ? (((ty % pat_rows) + pat_rows) % pat_rows) : ty;
 
         for (int32_t tx = tx0; tx <= tx1; tx++) {
-            int32_t sx = tx * 16 - (int32_t)px_x;
+            int32_t sx = tx * 16 - px_x;
             int32_t c0 = (sx < 0) ? -sx : 0;
             int32_t c1 = (sx + 16 > vp_w) ? (vp_w - sx) : 16;
             if (c0 >= c1) continue;
+            int32_t wtx = (pat_cols > 0) ? (((tx % pat_cols) + pat_cols) % pat_cols) : tx;
 
-            uint16_t map_off = (uint16_t)(ty * stride_bytes + tx * 2);
+            uint16_t map_off = (uint16_t)(wty * stride_bytes + wtx * 2);
             uint16_t raw_tid = mem_r16(c, SEG_OFF(curr->pmap_seg, map_off));
             uint16_t tile_off = (uint16_t)(((raw_tid & 0x00FFU) << 8) | ((raw_tid >> 8) & 0x00FFU));
             uint32_t base = SEG_OFF(curr->pblk_seg, tile_off);
@@ -495,7 +544,8 @@ static void render_sprite_queue(const CpuState *c,
                                   const SceneSnapshot *prev2,
                                   const SceneSnapshot *curr,
                                   uint8_t queue_id,
-                                  int16_t cam_x, int16_t cam_y,
+                                  int16_t wide_cam_x, int16_t orig_cam_x,
+                                  int32_t half_extra, int16_t cam_y,
                                   double alpha,
                                   uint8_t *dst, int vp_w, int vp_h) {
     uint16_t meta_seg = mem_r16(c, SEG_OFF(ZX_SEG, 0x0706U));
@@ -513,7 +563,9 @@ static void render_sprite_queue(const CpuState *c,
             wy = round_lerp_i16(pwy, s->world_y, alpha);
         }
 
-        int32_t sx = (int32_t)wx - (int32_t)cam_x;
+        int32_t sx = (s->handler == 0x99E7U)
+                     ? ((int32_t)wx - (int32_t)orig_cam_x + half_extra)
+                     : ((int32_t)wx - (int32_t)wide_cam_x);
         int32_t sy = (int32_t)wy - (int32_t)cam_y;
         int hflip = (s->frame_flags & 0x8000U) != 0;
         uint16_t meta_idx = s->frame_flags & 0x1FFFU;
@@ -583,26 +635,57 @@ void scene_render_viewport(const CpuState *c,
     int continuous = snapshots_continuous(prev, curr);
     const SceneSnapshot *prev2 = (continuous && prev == &g_prev && snapshots_continuous(&g_prev2, curr))
                                  ? &g_prev2 : NULL;
-    int16_t cam_x = continuous ? round_lerp_i16(prev->cam_x, curr->cam_x, alpha) : curr->cam_x;
+    double cam_x_f = continuous
+                     ? ((double)prev->cam_x + ((double)curr->cam_x - (double)prev->cam_x) * alpha)
+                     : (double)curr->cam_x;
+    int16_t orig_cam_x = (int16_t)llround(cam_x_f);
     int16_t cam_y = continuous ? round_lerp_i16(prev->cam_y, curr->cam_y, alpha) : curr->cam_y;
+    int32_t half_extra = (vp_w > SCENE_VP_W) ? ((vp_w - SCENE_VP_W) / 2) : 0;
+    double wide_cam_x_f = compute_wide_cam_x_f(cam_x_f, curr->cam_min_x, curr->cam_max_x, vp_w);
+    int16_t wide_cam_x = (int16_t)llround(wide_cam_x_f);
 
     if (curr->mode == SCENE_MODE_LEVEL) {
         int wrap_x = (int)curr->pmap_stride * 4;
         int wrap_y = (int)curr->pmap_rows * 8;
-        int16_t px_x = continuous ? wrap_lerp_i16(prev->px_cam_x, curr->px_cam_x, wrap_x, alpha) : curr->px_cam_x;
+        int16_t px_x_base;
+        if (continuous) {
+            if (curr->theme == 1) {
+                px_x_base = round_lerp_i16(prev->px_cam_x, curr->px_cam_x, alpha);
+            } else {
+                px_x_base = wrap_lerp_i16(prev->px_cam_x, curr->px_cam_x, wrap_x, alpha);
+            }
+        } else {
+            px_x_base = curr->px_cam_x;
+        }
+
+        int32_t wide_px_x = (int32_t)px_x_base;
+        if (vp_w > SCENE_VP_W) {
+            double px_rate = 0.5;
+            if (curr->theme == 6) {
+                px_rate = 0.0;
+            } else if (curr->theme == 1) {
+                int num = (int)curr->pmap_stride / 2 - 18;
+                int den = (int)curr->map_stride - 18;
+                if (num > 0 && den > 0) px_rate = (double)num / (double)den;
+            }
+            wide_px_x = (int32_t)llround((double)px_x_base +
+                                         ((wide_cam_x_f - cam_x_f) + (double)half_extra) * px_rate -
+                                         (double)half_extra);
+        }
+
         int16_t px_y = continuous ? wrap_lerp_i16(prev->px_cam_y, curr->px_cam_y, wrap_y, alpha) : curr->px_cam_y;
 
-        render_parallax(c, curr, px_x, px_y, dst, vp_w, vp_h);
-        render_tilemap_pass(c, curr, cam_x, cam_y, 0x8000U, dst, vp_w, vp_h);
-        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 1, cam_x, cam_y, alpha, dst, vp_w, vp_h);
-        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 0, cam_x, cam_y, alpha, dst, vp_w, vp_h);
-        render_player(c, continuous ? prev : NULL, curr, cam_x, cam_y, alpha, dst, vp_w, vp_h);
-        render_tilemap_pass(c, curr, cam_x, cam_y, 0x4000U, dst, vp_w, vp_h);
+        render_parallax(c, curr, wide_px_x, (int32_t)px_y, dst, vp_w, vp_h);
+        render_tilemap_pass(c, curr, wide_cam_x, cam_y, 0x8000U, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 1, wide_cam_x, orig_cam_x, half_extra, cam_y, alpha, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 0, wide_cam_x, orig_cam_x, half_extra, cam_y, alpha, dst, vp_w, vp_h);
+        render_player(c, continuous ? prev : NULL, curr, wide_cam_x, cam_y, alpha, dst, vp_w, vp_h);
+        render_tilemap_pass(c, curr, wide_cam_x, cam_y, 0x4000U, dst, vp_w, vp_h);
     } else if (curr->mode == SCENE_MODE_BONUS) {
         render_bonus_gradient(curr, dst, vp_w, vp_h);
-        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 1, cam_x, cam_y, alpha, dst, vp_w, vp_h);
-        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 0, cam_x, cam_y, alpha, dst, vp_w, vp_h);
-        render_player(c, continuous ? prev : NULL, curr, cam_x, cam_y, alpha, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 1, orig_cam_x, orig_cam_x, 0, cam_y, alpha, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 0, orig_cam_x, orig_cam_x, 0, cam_y, alpha, dst, vp_w, vp_h);
+        render_player(c, continuous ? prev : NULL, curr, orig_cam_x, cam_y, alpha, dst, vp_w, vp_h);
     }
 }
 
@@ -630,6 +713,13 @@ void scene_on_gameplay_wait_enter(CpuState *c, SceneMode mode) {
 
     g_curr.cam_x        = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0744U));
     g_curr.cam_y        = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0746U));
+    g_curr.cam_min_x    = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0184U));
+    g_curr.cam_max_x    = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0186U));
+    if (g_curr.cam_max_x <= g_curr.cam_min_x) {
+        g_curr.cam_min_x = 0;
+        g_curr.cam_max_x = (g_curr.map_stride * 8 > SCENE_VP_W)
+                           ? (int16_t)(g_curr.map_stride * 8 - SCENE_VP_W) : 0;
+    }
     g_curr.px_cam_x     = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0750U));
     g_curr.px_cam_y     = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0756U));
     g_curr.vga_x        = mem_r16(c, SEG_OFF(ZX_SEG, 0x0780U));
@@ -722,6 +812,40 @@ void scene_on_gameplay_wait_exit(void) {
     video_on_logic_wait_exit(g_wait_allow_interp && g_curr.valid);
 }
 
+void scene_on_spawn_window(CpuState *c) {
+    if (!c || g_wide_target_w <= SCENE_VP_W) return;
+    uint16_t active = mem_r16(c, SEG_OFF(ZX_SEG, 0x0758U));
+    if (active > g_ws_max_active_objs) g_ws_max_active_objs = active;
+    if (active >= 48U) return;
+
+    int16_t cam_x = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0744U));
+    int16_t cam_min_x = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0184U));
+    int16_t cam_max_x = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0186U));
+    if (cam_max_x <= cam_min_x) return;
+
+    int32_t wide_x0 = (int32_t)llround(compute_wide_cam_x_f((double)cam_x, cam_min_x, cam_max_x, g_wide_target_w));
+    int32_t wide_x1 = wide_x0 + g_wide_target_w;
+
+    int16_t orig_min = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0282U));
+    int16_t orig_max = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x027CU));
+    int32_t new_min = floor_div16(wide_x0 - 32);
+    int32_t new_max = floor_div16(wide_x1 + 32) + 1;
+
+    if (new_min < (int32_t)orig_min) mem_w16(c, SEG_OFF(ZX_SEG, 0x0282U), (uint16_t)(int16_t)new_min);
+    if (new_max > (int32_t)orig_max) mem_w16(c, SEG_OFF(ZX_SEG, 0x027CU), (uint16_t)(int16_t)new_max);
+}
+
+void scene_on_despawn_check(CpuState *c) {
+    if (!c || g_wide_target_w <= SCENE_VP_W) return;
+    if (mem_r16(c, SEG_OFF(ZX_SEG, 0x0708U)) == 0) return;
+    if (mem_r16(c, SEG_OFF(ZX_SEG, 0x41C7U)) == 0) return;
+
+    uint16_t m = mem_r16(c, SEG_OFF(ZX_SEG, 0x41C5U));
+    uint32_t expanded = (uint32_t)m + (uint32_t)(g_wide_target_w - SCENE_VP_W);
+    if (expanded > 0x0400U) expanded = 0x0400U;
+    mem_w16(c, SEG_OFF(ZX_SEG, 0x41C5U), (uint16_t)expanded);
+}
+
 int scene_is_in_gameplay_wait(void) {
     return g_in_wait;
 }
@@ -730,15 +854,91 @@ int scene_can_interpolate(void) {
     return g_in_wait && g_wait_allow_interp && g_curr.valid;
 }
 
+int scene_is_paused_in_level(const CpuState *c) {
+    return c && g_curr.valid && g_curr.mode == SCENE_MODE_LEVEL &&
+           mem_r16(c, SEG_OFF(ZX_SEG, 0x0D80U)) != 0;
+}
+
+int scene_can_widescreen(const CpuState *c) {
+    if (!c || !g_curr.valid || g_curr.mode != SCENE_MODE_LEVEL) return 0;
+    if (g_curr.map_seg == 0 || g_curr.blk_seg == 0) return 0;
+    if (scene_can_interpolate() || scene_is_paused_in_level(c)) return 1;
+    if (g_smoke_mode &&
+        mem_r16(c, SEG_OFF(ZX_SEG, 0x014CU)) != 0 &&
+        mem_r16(c, SEG_OFF(ZX_SEG, 0x4203U)) == 2 &&
+        mem_r16(c, SEG_OFF(ZX_SEG, 0x0D86U)) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
 int scene_compose_rgba(const CpuState *c, double alpha,
                        const uint8_t pal[256][3],
-                       uint32_t *out_rgba, int fb_w, int fb_h) {
-    if (!c || !out_rgba || !scene_can_interpolate()) return 0;
-    if (fb_w != 320 || fb_h != 200) return 0;
+                       uint32_t *out_rgba, int max_fb_w, int max_fb_h,
+                       int widescreen_vp_w,
+                       int *out_w, int *out_h, int *out_is_wide) {
+    if (!c || !out_rgba || !out_w || !out_h || !out_is_wide) return 0;
 
-    uint8_t idx_buf[320 * 200];
+    static uint8_t s_vp_buf[SCENE_MAX_VP_W * SCENE_VP_H];
     uint16_t start_off = video_get_crtc_start();
     const uint8_t *vram = &c->mem[0xA0000U];
+
+    if (widescreen_vp_w > SCENE_VP_W && scene_can_widescreen(c)) {
+        int wide_w = widescreen_vp_w & ~1;
+        if (wide_w < SCENE_VP_W) wide_w = SCENE_VP_W;
+        if (wide_w > SCENE_MAX_VP_W) wide_w = SCENE_MAX_VP_W;
+        if (wide_w > max_fb_w) wide_w = max_fb_w & ~1;
+
+        int hud_h = (int)g_curr.vga_y;
+        if (hud_h <= 0 || hud_h > 40) hud_h = 32;
+        int out_fb_h = hud_h + SCENE_VP_H;
+        if (wide_w >= SCENE_VP_W && out_fb_h <= max_fb_h) {
+            int hud_x = (wide_w - SCENE_VP_W) / 2;
+            int src_vx = (int)g_curr.vga_x;
+
+            for (int y = 0; y < hud_h; y++) {
+                uint32_t *dst_row = &out_rgba[y * wide_w];
+                for (int x = 0; x < wide_w; x++) {
+                    dst_row[x] = 0xFF000000U;
+                }
+                for (int x = 0; x < SCENE_VP_W; x++) {
+                    int sx = src_vx + x;
+                    if (sx >= 0 && sx < 320) {
+                        uint8_t idx = vram[(start_off + (uint16_t)(y * 320 + sx)) & 0xFFFFU];
+                        uint8_t r = pal[idx][0];
+                        uint8_t g = pal[idx][1];
+                        uint8_t b = pal[idx][2];
+                        dst_row[hud_x + x] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+                    }
+                }
+            }
+
+            double eff_alpha = (scene_is_paused_in_level(c) || !g_in_wait) ? 1.0 : alpha;
+            scene_render_viewport(c, &g_prev, &g_curr, eff_alpha, s_vp_buf, wide_w, SCENE_VP_H);
+
+            for (int y = 0; y < SCENE_VP_H; y++) {
+                const uint8_t *src_row = &s_vp_buf[y * wide_w];
+                uint32_t *dst_row = &out_rgba[(hud_h + y) * wide_w];
+                for (int x = 0; x < wide_w; x++) {
+                    uint8_t idx = src_row[x];
+                    uint8_t r = pal[idx][0];
+                    uint8_t g = pal[idx][1];
+                    uint8_t b = pal[idx][2];
+                    dst_row[x] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+                }
+            }
+
+            *out_w = wide_w;
+            *out_h = out_fb_h;
+            *out_is_wide = 1;
+            return 1;
+        }
+    }
+
+    if (!scene_can_interpolate()) return 0;
+    if (max_fb_w < 320 || max_fb_h < 200) return 0;
+
+    uint8_t idx_buf[320 * 200];
     if (start_off == 0) {
         memcpy(idx_buf, vram, sizeof(idx_buf));
     } else {
@@ -747,18 +947,17 @@ int scene_compose_rgba(const CpuState *c, double alpha,
         }
     }
 
-    uint8_t vp_buf[SCENE_VP_W * SCENE_VP_H];
-    scene_render_viewport(c, &g_prev, &g_curr, alpha, vp_buf, SCENE_VP_W, SCENE_VP_H);
+    scene_render_viewport(c, &g_prev, &g_curr, alpha, s_vp_buf, SCENE_VP_W, SCENE_VP_H);
 
     int vx = (int)g_curr.vga_x;
     int vy = (int)g_curr.vga_y;
     for (int y = 0; y < SCENE_VP_H; y++) {
         int dy = vy + y;
-        if (dy < 0 || dy >= fb_h) continue;
+        if (dy < 0 || dy >= 200) continue;
         for (int x = 0; x < SCENE_VP_W; x++) {
             int dx = vx + x;
-            if (dx >= 0 && dx < fb_w) {
-                idx_buf[dy * fb_w + dx] = vp_buf[y * SCENE_VP_W + x];
+            if (dx >= 0 && dx < 320) {
+                idx_buf[dy * 320 + dx] = s_vp_buf[y * SCENE_VP_W + x];
             }
         }
     }
@@ -771,7 +970,53 @@ int scene_compose_rgba(const CpuState *c, double alpha,
         out_rgba[i] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
     }
 
+    *out_w = 320;
+    *out_h = 200;
+    *out_is_wide = 0;
     return 1;
+}
+
+void scene_record_presented_frame(const CpuState *c, int is_wide,
+                                  int fb_w, int fb_h, const uint32_t *rgba) {
+    if (!g_verify_widescreen || !rgba) return;
+    if (c && g_wide_target_w > SCENE_VP_W) {
+        uint16_t active = mem_r16(c, SEG_OFF(ZX_SEG, 0x0758U));
+        if (active > g_ws_max_active_objs) g_ws_max_active_objs = active;
+    }
+    if (!is_wide) {
+        g_ws_frames_43++;
+        return;
+    }
+
+    g_ws_frames_wide++;
+    g_ws_last_wide_w = fb_w;
+    g_ws_last_wide_h = fb_h;
+
+    int margin_w = (fb_w - SCENE_VP_W) / 2;
+    int margin_lit = 0;
+    if (margin_w > 0 && fb_h > 32) {
+        for (int y = 32; y < fb_h && !margin_lit; y++) {
+            const uint32_t *row = &rgba[y * fb_w];
+            for (int x = 0; x < margin_w; x++) {
+                if ((row[x] & 0x00FFFFFFU) != 0) { margin_lit = 1; break; }
+            }
+            if (margin_lit) break;
+            for (int x = fb_w - margin_w; x < fb_w; x++) {
+                if ((row[x] & 0x00FFFFFFU) != 0) { margin_lit = 1; break; }
+            }
+        }
+    }
+    if (margin_lit) g_ws_margin_nonblack++;
+
+    int hud_lit = 0;
+    int hud_rows = (fb_h >= 32) ? 32 : fb_h;
+    for (int y = 0; y < hud_rows && !hud_lit; y++) {
+        const uint32_t *row = &rgba[y * fb_w];
+        for (int x = margin_w; x < fb_w - margin_w; x++) {
+            if ((row[x] & 0x00FFFFFFU) != 0) { hud_lit = 1; break; }
+        }
+    }
+    if (hud_lit) g_ws_hud_nonblack++;
 }
 
 void scene_print_verify_report(void) {
@@ -785,4 +1030,22 @@ void scene_print_verify_report(void) {
 
 int scene_verify_ok(void) {
     return (g_verify_frames >= 200 && g_verify_mismatch_pixels == 0 && g_verify_mid_distinct >= 100);
+}
+
+void scene_print_widescreen_report(void) {
+    printf("WIDESCREEN_VERIFY frames_43=%llu frames_wide=%llu wide_size=%dx%d margin_nonblack=%llu hud_nonblack=%llu max_active_objs=%u\n",
+           (unsigned long long)g_ws_frames_43,
+           (unsigned long long)g_ws_frames_wide,
+           g_ws_last_wide_w, g_ws_last_wide_h,
+           (unsigned long long)g_ws_margin_nonblack,
+           (unsigned long long)g_ws_hud_nonblack,
+           (unsigned)g_ws_max_active_objs);
+}
+
+int scene_verify_widescreen_ok(void) {
+    return (g_ws_frames_43 >= 200 &&
+            g_ws_frames_wide >= 200 &&
+            g_ws_margin_nonblack >= 200 &&
+            g_ws_hud_nonblack >= 200 &&
+            g_ws_max_active_objs < 55);
 }

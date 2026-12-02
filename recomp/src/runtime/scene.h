@@ -6,6 +6,7 @@
 
 #define SCENE_VP_W 288
 #define SCENE_VP_H 160
+#define SCENE_MAX_VP_W 576
 #define SCENE_MAX_SPRITES 256
 
 typedef enum SceneMode {
@@ -51,6 +52,8 @@ typedef struct SceneSnapshot {
 
     int16_t     cam_x;
     int16_t     cam_y;
+    int16_t     cam_min_x;
+    int16_t     cam_max_x;
     int16_t     px_cam_x;
     int16_t     px_cam_y;
     uint16_t    vga_x;
@@ -66,17 +69,23 @@ typedef struct SceneSnapshot {
     SceneSprite sprites[SCENE_MAX_SPRITES];
 } SceneSnapshot;
 
-void scene_init(int verify_mode);
+void scene_init(int verify_mode, int verify_widescreen);
+void scene_set_widescreen_width(int target_vp_w);
+void scene_set_smoke_mode(int smoke_mode);
 
 /* Hooks called from recompiled ZX.BUM */
 void scene_on_sprite_clear(void);
 void scene_on_sprite_push(const CpuState *c, uint8_t queue_id);
 void scene_on_gameplay_wait_enter(CpuState *c, SceneMode mode);
 void scene_on_gameplay_wait_exit(void);
+void scene_on_spawn_window(CpuState *c);
+void scene_on_despawn_check(CpuState *c);
 
 /* Query & rendering API */
 int  scene_is_in_gameplay_wait(void);
 int  scene_can_interpolate(void);
+int  scene_is_paused_in_level(const CpuState *c);
+int  scene_can_widescreen(const CpuState *c);
 
 void scene_render_viewport(const CpuState *c,
                            const SceneSnapshot *prev,
@@ -86,10 +95,17 @@ void scene_render_viewport(const CpuState *c,
 
 int  scene_compose_rgba(const CpuState *c, double alpha,
                         const uint8_t pal[256][3],
-                        uint32_t *out_rgba, int fb_w, int fb_h);
+                        uint32_t *out_rgba, int max_fb_w, int max_fb_h,
+                        int widescreen_vp_w,
+                        int *out_w, int *out_h, int *out_is_wide);
 
-/* Self-check diagnostics for --verify-scene */
+void scene_record_presented_frame(const CpuState *c, int is_wide,
+                                  int fb_w, int fb_h, const uint32_t *rgba);
+
+/* Self-check diagnostics for --verify-scene / --verify-widescreen */
 void scene_print_verify_report(void);
 int  scene_verify_ok(void);
+void scene_print_widescreen_report(void);
+int  scene_verify_widescreen_ok(void);
 
 #endif

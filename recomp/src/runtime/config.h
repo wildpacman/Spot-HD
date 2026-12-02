@@ -17,6 +17,14 @@ typedef enum AspectMode {
     ASPECT_COUNT
 } AspectMode;
 
+typedef enum WidescreenMode {
+    WIDESCREEN_OFF = 0,
+    WIDESCREEN_16_9 = 1,
+    WIDESCREEN_21_9 = 2,
+    WIDESCREEN_AUTO = 3,
+    WIDESCREEN_COUNT
+} WidescreenMode;
+
 typedef struct RemasterConfig {
     /* Video */
     int scale;
@@ -37,7 +45,7 @@ typedef struct RemasterConfig {
     int remaster_audio;
 
     /* Gameplay (forward-compatible for Stages 4-6) */
-    int widescreen;
+    WidescreenMode widescreen;
     int target_fps;
     int interpolation;
 
@@ -52,8 +60,11 @@ const char *config_filter_name(VideoFilter filter);
 const char *config_filter_key(VideoFilter filter);
 const char *config_aspect_name(AspectMode aspect);
 const char *config_aspect_key(AspectMode aspect);
+const char *config_widescreen_name(WidescreenMode mode);
+const char *config_widescreen_key(WidescreenMode mode);
 
 int config_parse_filter(const char *s, VideoFilter *out);
 int config_parse_aspect(const char *s, AspectMode *out);
+int config_parse_widescreen(const char *s, WidescreenMode *out);
 
 #endif

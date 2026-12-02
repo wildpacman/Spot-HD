@@ -1,6 +1,7 @@
 /* Auto-generated static recompilation of ZX.BUM (chunk 01) */
 #include "recomp.h"
 #include "../runtime/video.h"
+#include "../runtime/scene.h"
 
 uint16_t zx_chunk_01(CpuState *c, uint16_t ip) {
     switch (ip) {
@@ -201,6 +202,7 @@ L_1823:
     { uint16_t _res = alu_add16(c, c->ax, 0xeU); c->ax = (uint16_t)(_res); }
     mem_w16(c, SEG_OFF(c->cs, (uint16_t)(0x280)), c->ax);
 L_185f:
+    scene_on_spawn_window(c);
     str_lods(c, c->ds, 2);
     alu_cmp16(c, c->ax, 0xffffU);
     if ((c->zf)) { goto L_18c5; }

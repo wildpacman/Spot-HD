@@ -649,9 +649,13 @@ int gl_renderer_selftest(void) {
     }
 
     static uint32_t test_fb[320 * 200];
+    static uint32_t test_wide_fb[410 * 192];
     static uint32_t test_osd[640 * 360];
     for (int i = 0; i < 320 * 200; i++) {
         test_fb[i] = 0xFF3322CCu;
+    }
+    for (int i = 0; i < 410 * 192; i++) {
+        test_wide_fb[i] = 0xFF4499EEu;
     }
     test_osd[0] = 0x80FFFFFFu;
 
@@ -662,6 +666,17 @@ int gl_renderer_selftest(void) {
         GLenum err = glGetError();
         if (err != GL_NO_ERROR) {
             fprintf(stderr, "gl_renderer_selftest: GL error 0x%X on filter %d\n", (unsigned)err, f);
+            gl_renderer_shutdown();
+            SDL_DestroyWindow(win);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 1;
+        }
+        gl_renderer_present(test_wide_fb, 410, 192, 0, 0, 410, 192,
+                            640, 360, 0, 0, 640, 360,
+                            (VideoFilter)f, test_osd, 640, 360, 1, 1);
+        err = glGetError();
+        if (err != GL_NO_ERROR) {
+            fprintf(stderr, "gl_renderer_selftest: GL error 0x%X on wide filter %d\n", (unsigned)err, f);
             gl_renderer_shutdown();
             SDL_DestroyWindow(win);
             SDL_QuitSubSystem(SDL_INIT_VIDEO);

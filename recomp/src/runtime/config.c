@@ -67,7 +67,7 @@ void config_set_defaults(RemasterConfig *cfg) {
     cfg->opl_stereo = 1;
     cfg->remaster_audio = 1;
 
-    cfg->widescreen = 0;
+    cfg->widescreen = WIDESCREEN_OFF;
     cfg->target_fps = 0;
     cfg->interpolation = 1;
 
@@ -114,6 +114,26 @@ const char *config_aspect_key(AspectMode aspect) {
     }
 }
 
+const char *config_widescreen_name(WidescreenMode mode) {
+    switch (mode) {
+        case WIDESCREEN_OFF:  return "Off (4:3)";
+        case WIDESCREEN_16_9: return "16:9 Native";
+        case WIDESCREEN_21_9: return "21:9 Native";
+        case WIDESCREEN_AUTO: return "Auto Wide";
+        default:              return "Off (4:3)";
+    }
+}
+
+const char *config_widescreen_key(WidescreenMode mode) {
+    switch (mode) {
+        case WIDESCREEN_OFF:  return "off";
+        case WIDESCREEN_16_9: return "16_9";
+        case WIDESCREEN_21_9: return "21_9";
+        case WIDESCREEN_AUTO: return "auto";
+        default:              return "off";
+    }
+}
+
 int config_parse_filter(const char *s, VideoFilter *out) {
     if (!s || !out) return 0;
     if (str_ieq(s, "nearest")) { *out = FILTER_NEAREST; return 1; }
@@ -154,6 +174,28 @@ int config_parse_aspect(const char *s, AspectMode *out) {
     int n = 0;
     if (parse_bool_or_int(s, &n) && n >= 0 && n < ASPECT_COUNT) {
         *out = (AspectMode)n;
+        return 1;
+    }
+    return 0;
+}
+
+int config_parse_widescreen(const char *s, WidescreenMode *out) {
+    if (!s || !*s || !out) return 0;
+    if (str_ieq(s, "off") || str_ieq(s, "0") || str_ieq(s, "false") || str_ieq(s, "no")) {
+        *out = WIDESCREEN_OFF;
+        return 1;
+    }
+    if (str_ieq(s, "16:9") || str_ieq(s, "16_9") || str_ieq(s, "169") ||
+        str_ieq(s, "on") || str_ieq(s, "1") || str_ieq(s, "true") || str_ieq(s, "yes")) {
+        *out = WIDESCREEN_16_9;
+        return 1;
+    }
+    if (str_ieq(s, "21:9") || str_ieq(s, "21_9") || str_ieq(s, "219") || str_ieq(s, "2")) {
+        *out = WIDESCREEN_21_9;
+        return 1;
+    }
+    if (str_ieq(s, "auto") || str_ieq(s, "3")) {
+        *out = WIDESCREEN_AUTO;
         return 1;
     }
     return 0;
@@ -222,8 +264,9 @@ int config_load(RemasterConfig *cfg, const char *path) {
                 cfg->remaster_audio = iv ? 1 : 0;
             }
         } else if (str_ieq(section, "gameplay")) {
-            if (str_ieq(key, "widescreen") && parse_bool_or_int(val, &iv)) {
-                cfg->widescreen = iv ? 1 : 0;
+            if (str_ieq(key, "widescreen")) {
+                WidescreenMode w;
+                if (config_parse_widescreen(val, &w)) cfg->widescreen = w;
             } else if (str_ieq(key, "target_fps") && parse_bool_or_int(val, &iv)) {
                 cfg->target_fps = clamp_int(iv, 0, 240);
             } else if (str_ieq(key, "interpolation") && parse_bool_or_int(val, &iv)) {
@@ -261,7 +304,7 @@ int config_save(const RemasterConfig *cfg, const char *path) {
     fprintf(fp, "remaster_audio = %d\n", cfg->remaster_audio ? 1 : 0);
 
     fprintf(fp, "\n[gameplay]\n");
-    fprintf(fp, "widescreen = %d\n", cfg->widescreen ? 1 : 0);
+    fprintf(fp, "widescreen = %s\n", config_widescreen_key(cfg->widescreen));
     fprintf(fp, "target_fps = %d\n", cfg->target_fps);
     fprintf(fp, "interpolation = %d\n", cfg->interpolation ? 1 : 0);
 

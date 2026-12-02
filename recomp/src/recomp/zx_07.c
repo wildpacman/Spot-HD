@@ -832,6 +832,7 @@ L_9901:
     c->di = (uint16_t)(pop16(c));
     return pop16(c);
 L_9903:
+    scene_on_despawn_check(c);
     c->ax = (uint16_t)(mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x744))));
     { uint16_t _res = alu_sub16(c, c->ax, mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x41c5)))); c->ax = (uint16_t)(_res); }
     alu_cmp16(c, mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x2ea))), c->ax);
