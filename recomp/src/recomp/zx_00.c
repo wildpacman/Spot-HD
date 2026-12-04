@@ -348,6 +348,7 @@ L_04f8:
 L_04fb:
     push16(c, 0x04fe); return 0xea43;
 L_04fe:
+    scene_on_level_exit();
     push16(c, 0x0501); return 0x2659;
 L_0501:
     if ((!c->zf)) { goto L_06e5; }
@@ -359,6 +360,7 @@ L_0508:
 L_050d:
     push16(c, 0x0510); goto L_13a4;
 L_0510:
+    scene_on_level_exit();
     push16(c, 0x0513); goto L_13c8;
 L_0513:
     push16(c, 0x0516); return 0x2adb;
@@ -366,8 +368,10 @@ L_0516:
     if ((c->zf)) { { if (!c->in_irq && (++c->loop_ticks & 0x3FFU) == 0) { video_pump(c); if (!c->running) return 0; } goto L_04fe; } }
     push16(c, 0x051b); goto L_0fbf;
 L_051b:
+    scene_on_level_enter();
     push16(c, 0x051e); goto L_1538;
 L_051e:
+    scene_on_level_enter();
     push16(c, 0x0521); goto L_140a;
 L_0521:
     push16(c, 0x0524); return 0x18d5;
@@ -516,12 +520,14 @@ L_0669:
 L_0674:
     push16(c, 0x0677); return 0xe843;
 L_0677:
+    scene_on_level_exit();
     { if (!c->in_irq && (++c->loop_ticks & 0x3FFU) == 0) { video_pump(c); if (!c->running) return 0; } goto L_04fe; }
 L_067a:
     alu_cmp16(c, mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x420f))), 0x0U);
     if ((!c->zf)) { goto L_0685; }
     push16(c, 0x0685); return 0x9952;
 L_0685:
+    scene_on_level_exit();
     push16(c, 0x0688); return 0x42db;
 L_0688:
     alu_cmp16(c, mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x4215))), 0x0U);
@@ -531,6 +537,7 @@ L_0693:
     mem_w16(c, SEG_OFF(c->cs, (uint16_t)(0x4229)), 0x0U);
     { if (!c->in_irq && (++c->loop_ticks & 0x3FFU) == 0) { video_pump(c); if (!c->running) return 0; } goto L_0510; }
 L_069d:
+    scene_on_level_exit();
     mem_w16(c, SEG_OFF(c->cs, (uint16_t)(0x14c)), 0x0U);
     mem_w16(c, SEG_OFF(c->cs, (uint16_t)(0x4203)), 0x3U);
     mem_w16(c, SEG_OFF(c->cs, (uint16_t)(0x4229)), 0xffffU);

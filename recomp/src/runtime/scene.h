@@ -74,6 +74,8 @@ void scene_set_widescreen_width(int target_vp_w);
 void scene_set_smoke_mode(int smoke_mode);
 
 /* Hooks called from recompiled ZX.BUM */
+void scene_on_level_enter(void);
+void scene_on_level_exit(void);
 void scene_on_sprite_clear(void);
 void scene_on_sprite_push(const CpuState *c, uint8_t queue_id);
 void scene_on_gameplay_wait_enter(CpuState *c, SceneMode mode);
@@ -85,6 +87,7 @@ void scene_on_despawn_check(CpuState *c);
 int  scene_is_in_gameplay_wait(void);
 int  scene_can_interpolate(void);
 int  scene_is_paused_in_level(const CpuState *c);
+int  scene_is_overlay_active(const CpuState *c);
 int  scene_can_widescreen(const CpuState *c);
 
 void scene_render_viewport(const CpuState *c,

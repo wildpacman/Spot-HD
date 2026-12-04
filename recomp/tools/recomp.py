@@ -614,8 +614,15 @@ def generate_module(name, insns, targets, max_chunk_insns=900):
         out.append("    }")
 
         zx_scene_hooks = {
+            0x04fe: "scene_on_level_exit();",
+            0x0510: "scene_on_level_exit();",
+            0x051b: "scene_on_level_enter();",
+            0x051e: "scene_on_level_enter();",
             0x0557: "scene_on_gameplay_wait_enter(c, SCENE_MODE_LEVEL);",
             0x055d: "scene_on_gameplay_wait_exit();",
+            0x0677: "scene_on_level_exit();",
+            0x0685: "scene_on_level_exit();",
+            0x069d: "scene_on_level_exit();",
             0x185f: "scene_on_spawn_window(c);",
             0x9903: "scene_on_despawn_check(c);",
             0x9a4e: "scene_on_sprite_clear();",

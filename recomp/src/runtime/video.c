@@ -715,7 +715,8 @@ static void run_one_sim_tick(CpuState *c) {
  * so during normal interpolated gameplay only the wait phase presents. If the
  * logic phase runs longer than one logic frame (transitions, loading), fall
  * back to presenting VRAM as before. */
-static int logic_phase_present_blocked(double now_ns) {
+static int logic_phase_present_blocked(const CpuState *c, double now_ns) {
+    if (scene_is_overlay_active(c)) return 0;
     if ((!g_cfg->interpolation && g_cfg->widescreen == WIDESCREEN_OFF) || !g_wait_exit_interp) return 0;
     return (now_ns - g_wait_exit_ns) < (3.0 * SIM_TICK_NS + 5000000.0);
 }
@@ -783,7 +784,7 @@ static void step_frame(CpuState *c, int wait_vsync) {
         } else {
             present_due = ((now_ns - g_last_present_ns) >= fallback_present_ns) &&
                           ((g_present_period_ns <= 0.0) || (now_ns >= g_next_present_ns)) &&
-                          !logic_phase_present_blocked(now_ns);
+                          !logic_phase_present_blocked(c, now_ns);
         }
 
         if (present_due && (!wait_vsync || ran_sim_for_wait || !scene_is_in_gameplay_wait())) {
@@ -837,7 +838,7 @@ static void step_frame(CpuState *c, int wait_vsync) {
             } else {
                 double cur_ns = get_now_ns();
                 /* Never sleep inside the game's logic phase: it only delays the frame */
-                if (!logic_phase_present_blocked(cur_ns) &&
+                if (!logic_phase_present_blocked(c, cur_ns) &&
                     (cur_ns - g_last_present_ns) >= fallback_present_ns &&
                     (g_next_sim_ns - cur_ns) > 2000000.0) {
                     SDL_Delay(1);

@@ -16,10 +16,10 @@ static SceneSprite   g_stage_sprites[SCENE_MAX_SPRITES];
 static int           g_stage_count = 0;
 
 static int           g_in_wait = 0;
+static int           g_in_level_loop = 0;
 static int           g_wait_allow_interp = 0;
 static int           g_verify_mode = 0;
 static int           g_verify_widescreen = 0;
-static int           g_smoke_mode = 0;
 static int           g_wide_target_w = SCENE_VP_W;
 
 static uint64_t      g_verify_frames = 0;
@@ -82,6 +82,108 @@ static double compute_wide_cam_x_f(double cam_x_f, int16_t cam_min_x, int16_t ca
     return wide_x;
 }
 
+static void compute_map_art_bounds(const CpuState *c,
+                                   uint16_t map_seg, uint16_t map_stride,
+                                   uint16_t map_rows, uint16_t theme,
+                                   int32_t *out_left_x, int32_t *out_right_x) {
+    static uint16_t s_cached_seg = 0, s_cached_stride = 0, s_cached_rows = 0, s_cached_theme = 0;
+    static int32_t s_cached_left = 0, s_cached_right = 0;
+
+    int cols = (int)map_stride / 2;
+    int rows = (int)map_rows;
+    if (map_seg == 0 || cols <= 0 || rows <= 0) {
+        *out_left_x = 0;
+        *out_right_x = cols * 16;
+        return;
+    }
+
+    if (map_seg == s_cached_seg && map_stride == s_cached_stride &&
+        map_rows == s_cached_rows && theme == s_cached_theme) {
+        *out_left_x = s_cached_left;
+        *out_right_x = s_cached_right;
+        return;
+    }
+
+    int first_col = -1, last_col = -1;
+    if ((int16_t)theme >= 7 && rows > 1) {
+        for (int tx = 0; tx < cols; tx++) {
+            int full = 1;
+            for (int ty = 1; ty < rows; ty++) {
+                uint16_t entry = mem_r16(c, SEG_OFF(map_seg, (uint16_t)(ty * (int)map_stride + tx * 2)));
+                if ((entry & 0x03FFU) == 0) {
+                    full = 0;
+                    break;
+                }
+            }
+            if (full) {
+                if (first_col < 0) first_col = tx;
+                last_col = tx;
+            }
+        }
+    }
+
+    if (first_col < 0) {
+        for (int tx = 0; tx < cols; tx++) {
+            int any = 0;
+            for (int ty = 0; ty < rows; ty++) {
+                uint16_t entry = mem_r16(c, SEG_OFF(map_seg, (uint16_t)(ty * (int)map_stride + tx * 2)));
+                if ((entry & 0x03FFU) != 0) {
+                    any = 1;
+                    break;
+                }
+            }
+            if (any) {
+                if (first_col < 0) first_col = tx;
+                last_col = tx;
+            }
+        }
+    }
+
+    if (first_col < 0 || last_col < first_col) {
+        first_col = 0;
+        last_col = cols - 1;
+    }
+
+    s_cached_seg = map_seg;
+    s_cached_stride = map_stride;
+    s_cached_rows = map_rows;
+    s_cached_theme = theme;
+    s_cached_left = (int32_t)first_col * 16;
+    s_cached_right = (int32_t)(last_col + 1) * 16;
+
+    *out_left_x = s_cached_left;
+    *out_right_x = s_cached_right;
+}
+
+static void get_effective_cam_bounds(const CpuState *c,
+                                     uint16_t map_seg, uint16_t map_stride,
+                                     uint16_t map_rows, uint16_t theme,
+                                     int16_t *out_min_x, int16_t *out_max_x) {
+    int16_t min_x = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0184U));
+    int16_t max_x = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0186U));
+    if (max_x <= min_x) {
+        min_x = 0;
+        max_x = (map_stride * 8 > SCENE_VP_W)
+                ? (int16_t)(map_stride * 8 - SCENE_VP_W) : 0;
+    }
+
+    if (map_seg != 0) {
+        int32_t art_l = 0, art_r = 0;
+        compute_map_art_bounds(c, map_seg, map_stride, map_rows, theme, &art_l, &art_r);
+        int32_t wl = (int32_t)min_x;
+        int32_t wr = (int32_t)max_x + SCENE_VP_W;
+        if (art_l > wl) wl = art_l;
+        if (art_r < wr) wr = art_r;
+        if (wr > wl) {
+            min_x = (int16_t)wl;
+            max_x = (int16_t)(wr - SCENE_VP_W);
+        }
+    }
+
+    *out_min_x = min_x;
+    *out_max_x = max_x;
+}
+
 static int snapshots_continuous(const SceneSnapshot *p, const SceneSnapshot *c) {
     if (!p->valid || !c->valid) return 0;
     if (p->mode != c->mode) return 0;
@@ -100,6 +202,7 @@ void scene_init(int verify_mode, int verify_widescreen) {
     memset(g_stage_sprites, 0, sizeof(g_stage_sprites));
     g_stage_count = 0;
     g_in_wait = 0;
+    g_in_level_loop = 0;
     g_wait_allow_interp = 0;
     g_verify_mode = verify_mode ? 1 : 0;
     g_verify_widescreen = verify_widescreen ? 1 : 0;
@@ -128,7 +231,25 @@ void scene_set_widescreen_width(int target_vp_w) {
 }
 
 void scene_set_smoke_mode(int smoke_mode) {
-    g_smoke_mode = smoke_mode ? 1 : 0;
+    (void)smoke_mode;
+}
+
+void scene_on_level_enter(void) {
+    g_in_level_loop = 1;
+    g_in_wait = 0;
+    g_wait_allow_interp = 0;
+    g_curr.valid = 0;
+    g_prev.valid = 0;
+    g_prev2.valid = 0;
+}
+
+void scene_on_level_exit(void) {
+    g_in_level_loop = 0;
+    g_in_wait = 0;
+    g_wait_allow_interp = 0;
+    g_curr.valid = 0;
+    g_prev.valid = 0;
+    g_prev2.valid = 0;
 }
 
 void scene_on_sprite_clear(void) {
@@ -566,6 +687,12 @@ static void render_sprite_queue(const CpuState *c,
         int32_t sx = (s->handler == 0x99E7U)
                      ? ((int32_t)wx - (int32_t)orig_cam_x + half_extra)
                      : ((int32_t)wx - (int32_t)wide_cam_x);
+        int wrap_bonus = (curr->mode == SCENE_MODE_BONUS && vp_w > SCENE_VP_W && s->handler == 0x4A07U);
+        if (wrap_bonus) {
+            int32_t rel = ((sx % 512) + 512) % 512;
+            if (rel >= 480) rel -= 512;
+            sx = rel;
+        }
         int32_t sy = (int32_t)wy - (int32_t)cam_y;
         int hflip = (s->frame_flags & 0x8000U) != 0;
         uint16_t meta_idx = s->frame_flags & 0x1FFFU;
@@ -583,6 +710,12 @@ static void render_sprite_queue(const CpuState *c,
                                 sx, sy + (int32_t)dy_hot,
                                 dx_hot, hflip, s->pal_off,
                                 dst, vp_w, vp_h);
+            if (wrap_bonus && sx + 512 < vp_w + 32) {
+                draw_sprite_clipped(c, (uint16_t)(bx + 0x0156U),
+                                    sx + 512, sy + (int32_t)dy_hot,
+                                    dx_hot, hflip, s->pal_off,
+                                    dst, vp_w, vp_h);
+            }
         }
     }
 }
@@ -682,10 +815,11 @@ void scene_render_viewport(const CpuState *c,
         render_player(c, continuous ? prev : NULL, curr, wide_cam_x, cam_y, alpha, dst, vp_w, vp_h);
         render_tilemap_pass(c, curr, wide_cam_x, cam_y, 0x4000U, dst, vp_w, vp_h);
     } else if (curr->mode == SCENE_MODE_BONUS) {
+        int16_t bonus_cam_x = (int16_t)((int32_t)orig_cam_x - half_extra);
         render_bonus_gradient(curr, dst, vp_w, vp_h);
-        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 1, orig_cam_x, orig_cam_x, 0, cam_y, alpha, dst, vp_w, vp_h);
-        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 0, orig_cam_x, orig_cam_x, 0, cam_y, alpha, dst, vp_w, vp_h);
-        render_player(c, continuous ? prev : NULL, curr, orig_cam_x, cam_y, alpha, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 1, bonus_cam_x, orig_cam_x, half_extra, cam_y, alpha, dst, vp_w, vp_h);
+        render_sprite_queue(c, continuous ? prev : NULL, prev2, curr, 0, bonus_cam_x, orig_cam_x, half_extra, cam_y, alpha, dst, vp_w, vp_h);
+        render_player(c, continuous ? prev : NULL, curr, bonus_cam_x, cam_y, alpha, dst, vp_w, vp_h);
     }
 }
 
@@ -713,13 +847,8 @@ void scene_on_gameplay_wait_enter(CpuState *c, SceneMode mode) {
 
     g_curr.cam_x        = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0744U));
     g_curr.cam_y        = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0746U));
-    g_curr.cam_min_x    = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0184U));
-    g_curr.cam_max_x    = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0186U));
-    if (g_curr.cam_max_x <= g_curr.cam_min_x) {
-        g_curr.cam_min_x = 0;
-        g_curr.cam_max_x = (g_curr.map_stride * 8 > SCENE_VP_W)
-                           ? (int16_t)(g_curr.map_stride * 8 - SCENE_VP_W) : 0;
-    }
+    get_effective_cam_bounds(c, g_curr.map_seg, g_curr.map_stride, g_curr.map_rows, g_curr.theme,
+                             &g_curr.cam_min_x, &g_curr.cam_max_x);
     g_curr.px_cam_x     = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0750U));
     g_curr.px_cam_y     = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0756U));
     g_curr.vga_x        = mem_r16(c, SEG_OFF(ZX_SEG, 0x0780U));
@@ -819,8 +948,12 @@ void scene_on_spawn_window(CpuState *c) {
     if (active >= 48U) return;
 
     int16_t cam_x = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0744U));
-    int16_t cam_min_x = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0184U));
-    int16_t cam_max_x = (int16_t)mem_r16(c, SEG_OFF(ZX_SEG, 0x0186U));
+    uint16_t map_seg = mem_r16(c, SEG_OFF(ZX_SEG, 0x0708U));
+    uint16_t map_stride = mem_r16(c, SEG_OFF(ZX_SEG, 0x0748U));
+    uint16_t map_rows = mem_r16(c, SEG_OFF(ZX_SEG, 0x074AU));
+    uint16_t theme = mem_r16(c, SEG_OFF(ZX_SEG, 0x0760U));
+    int16_t cam_min_x = 0, cam_max_x = 0;
+    get_effective_cam_bounds(c, map_seg, map_stride, map_rows, theme, &cam_min_x, &cam_max_x);
     if (cam_max_x <= cam_min_x) return;
 
     int32_t wide_x0 = (int32_t)llround(compute_wide_cam_x_f((double)cam_x, cam_min_x, cam_max_x, g_wide_target_w));
@@ -854,22 +987,181 @@ int scene_can_interpolate(void) {
     return g_in_wait && g_wait_allow_interp && g_curr.valid;
 }
 
+static int vram_bottom_strip_has_text(const CpuState *c) {
+    if (!c) return 0;
+    uint16_t start_off = video_get_crtc_start();
+    const uint8_t *vram = &c->mem[0xA0000U];
+    for (int y = 192; y < 200; y++) {
+        for (int x = 0; x < 320; x++) {
+            uint8_t idx = vram[(start_off + (uint16_t)(y * 320 + x)) & 0xFFFFU];
+            if (idx != 0 && idx != 0xFFU) return 1;
+        }
+    }
+    return 0;
+}
+
 int scene_is_paused_in_level(const CpuState *c) {
-    return c && g_curr.valid && g_curr.mode == SCENE_MODE_LEVEL &&
+    return c && g_in_level_loop && g_curr.valid && g_curr.mode == SCENE_MODE_LEVEL &&
            mem_r16(c, SEG_OFF(ZX_SEG, 0x0D80U)) != 0;
 }
 
+int scene_is_overlay_active(const CpuState *c) {
+    return c && g_in_level_loop && g_curr.valid && g_curr.mode == SCENE_MODE_LEVEL &&
+           (mem_r16(c, SEG_OFF(ZX_SEG, 0x0D80U)) != 0 || vram_bottom_strip_has_text(c));
+}
+
 int scene_can_widescreen(const CpuState *c) {
-    if (!c || !g_curr.valid || g_curr.mode != SCENE_MODE_LEVEL) return 0;
-    if (g_curr.map_seg == 0 || g_curr.blk_seg == 0) return 0;
-    if (scene_can_interpolate() || scene_is_paused_in_level(c)) return 1;
-    if (g_smoke_mode &&
-        mem_r16(c, SEG_OFF(ZX_SEG, 0x014CU)) != 0 &&
-        mem_r16(c, SEG_OFF(ZX_SEG, 0x4203U)) == 2 &&
-        mem_r16(c, SEG_OFF(ZX_SEG, 0x0D86U)) == 0) {
-        return 1;
+    if (!c) return 0;
+
+    if (g_in_level_loop) {
+        if (!g_curr.valid || g_curr.mode != SCENE_MODE_LEVEL) {
+            return 1; /* pre-frame-1 HUD fade-in / level setup */
+        }
+        if (g_curr.map_seg != 0 && g_curr.blk_seg != 0) {
+            return 1; /* active level: gameplay, dissolve-in, Pause (P), Abort (Esc) */
+        }
     }
+
+    if (scene_can_interpolate() && g_curr.mode == SCENE_MODE_BONUS) {
+        return 1; /* Level Clear / Bonus Tally / Death cutscene */
+    }
+
     return 0;
+}
+
+static inline uint32_t hud_vram_rgba(const uint8_t *vram, uint16_t start_off,
+                                     const uint8_t pal[256][3], int sx, int y) {
+    uint8_t idx = vram[(start_off + (uint16_t)(y * 320 + sx)) & 0xFFFFU];
+    uint8_t r = pal[idx][0];
+    uint8_t g = pal[idx][1];
+    uint8_t b = pal[idx][2];
+    return 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+}
+
+static void compose_widescreen_hud(const uint8_t *vram, uint16_t start_off,
+                                   const uint8_t pal[256][3],
+                                   int src_vx, int hud_h, int wide_w,
+                                   uint32_t *out_rgba) {
+    int can_stretch = (hud_h == 32 && src_vx >= 0 &&
+                       src_vx + SCENE_VP_W <= 320 && wide_w > SCENE_VP_W);
+    if (can_stretch) {
+        uint8_t body_idx = vram[(start_off + (uint16_t)(2 * 320 + src_vx + 72)) & 0xFFFFU];
+        if (body_idx == 0) {
+            can_stretch = 0;
+        } else {
+            for (int y = 2; y <= 29; y++) {
+                uint8_t p72 = vram[(start_off + (uint16_t)(y * 320 + src_vx + 72)) & 0xFFFFU];
+                uint8_t p73 = vram[(start_off + (uint16_t)(y * 320 + src_vx + 73)) & 0xFFFFU];
+                if (p72 != body_idx || p73 != body_idx) {
+                    can_stretch = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (can_stretch) {
+        enum {
+            LEFT_W    = 74,
+            MID_SRC   = 74,
+            MID_W     = 133,
+            RIGHT_SRC = 207,
+            RIGHT_W   = 81
+        };
+        int right_dst_x = wide_w - RIGHT_W;
+        int mid_dst_x = ((wide_w / 2) - 70) & ~1;
+        if (mid_dst_x < LEFT_W) mid_dst_x = LEFT_W;
+        if (mid_dst_x + MID_W > right_dst_x) mid_dst_x = right_dst_x - MID_W;
+
+        for (int y = 0; y < hud_h; y++) {
+            uint32_t *dst_row = &out_rgba[y * wide_w];
+            uint32_t fill_even = hud_vram_rgba(vram, start_off, pal, src_vx + 72, y);
+            uint32_t fill_odd  = hud_vram_rgba(vram, start_off, pal, src_vx + 73, y);
+
+            for (int x = 0; x < LEFT_W; x++) {
+                dst_row[x] = hud_vram_rgba(vram, start_off, pal, src_vx + x, y);
+            }
+            for (int x = LEFT_W; x < mid_dst_x; x++) {
+                dst_row[x] = (x & 1) ? fill_odd : fill_even;
+            }
+            for (int x = 0; x < MID_W; x++) {
+                dst_row[mid_dst_x + x] = hud_vram_rgba(vram, start_off, pal, src_vx + MID_SRC + x, y);
+            }
+            for (int x = mid_dst_x + MID_W; x < right_dst_x; x++) {
+                dst_row[x] = (x & 1) ? fill_odd : fill_even;
+            }
+            for (int x = 0; x < RIGHT_W; x++) {
+                dst_row[right_dst_x + x] = hud_vram_rgba(vram, start_off, pal, src_vx + RIGHT_SRC + x, y);
+            }
+        }
+        return;
+    }
+
+    int hud_x = (wide_w - SCENE_VP_W) / 2;
+    for (int y = 0; y < hud_h; y++) {
+        uint32_t *dst_row = &out_rgba[y * wide_w];
+        for (int x = 0; x < wide_w; x++) {
+            dst_row[x] = 0xFF000000U;
+        }
+        for (int x = 0; x < SCENE_VP_W; x++) {
+            int sx = src_vx + x;
+            if (sx >= 0 && sx < 320) {
+                dst_row[hud_x + x] = hud_vram_rgba(vram, start_off, pal, sx, y);
+            }
+        }
+    }
+}
+
+static void overlay_bottom_status_text(const uint8_t *vram, uint16_t start_off,
+                                       const uint8_t pal[256][3],
+                                       int wide_w, int out_fb_h, uint32_t *out_rgba) {
+    int min_x = 320, max_x = -1;
+    for (int y = 192; y < 200; y++) {
+        for (int x = 0; x < 320; x++) {
+            uint8_t idx = vram[(start_off + (uint16_t)(y * 320 + x)) & 0xFFFFU];
+            if (idx != 0 && idx != 0xFFU && (pal[idx][0] | pal[idx][1] | pal[idx][2]) != 0) {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+            }
+        }
+    }
+    if (max_x < min_x || out_fb_h < 12) return;
+
+    int tw = max_x - min_x + 1;
+    int dst_x0 = (wide_w - tw) / 2;
+    int box_x0 = dst_x0 - 8;
+    int box_x1 = dst_x0 + tw + 8;
+    if (box_x0 < 0) box_x0 = 0;
+    if (box_x1 > wide_w) box_x1 = wide_w;
+
+    int box_y0 = out_fb_h - 12;
+    for (int py = box_y0; py < out_fb_h; py++) {
+        uint32_t *row = &out_rgba[py * wide_w];
+        for (int px = box_x0; px < box_x1; px++) {
+            uint32_t c = row[px];
+            uint32_t r = ((c & 0xFFU) * 3U) / 10U;
+            uint32_t g = (((c >> 8) & 0xFFU) * 3U) / 10U;
+            uint32_t b = (((c >> 16) & 0xFFU) * 3U) / 10U;
+            row[px] = 0xFF000000U | (b << 16) | (g << 8) | r;
+        }
+    }
+
+    int text_y0 = out_fb_h - 10;
+    for (int row_i = 0; row_i < 8; row_i++) {
+        int vy = 192 + row_i;
+        int dy = text_y0 + row_i;
+        uint32_t *dst_row = &out_rgba[dy * wide_w];
+        for (int x = min_x; x <= max_x; x++) {
+            uint8_t idx = vram[(start_off + (uint16_t)(vy * 320 + x)) & 0xFFFFU];
+            if (idx != 0 && idx != 0xFFU && (pal[idx][0] | pal[idx][1] | pal[idx][2]) != 0) {
+                int dx = dst_x0 + (x - min_x);
+                if (dx >= 0 && dx < wide_w) {
+                    dst_row[dx] = 0xFF000000U | ((uint32_t)pal[idx][2] << 16) |
+                                  ((uint32_t)pal[idx][1] << 8) | (uint32_t)pal[idx][0];
+                }
+            }
+        }
+    }
 }
 
 int scene_compose_rgba(const CpuState *c, double alpha,
@@ -889,42 +1181,67 @@ int scene_compose_rgba(const CpuState *c, double alpha,
         if (wide_w > SCENE_MAX_VP_W) wide_w = SCENE_MAX_VP_W;
         if (wide_w > max_fb_w) wide_w = max_fb_w & ~1;
 
-        int hud_h = (int)g_curr.vga_y;
-        if (hud_h <= 0 || hud_h > 40) hud_h = 32;
+        int hud_h = (g_curr.valid && g_curr.vga_y > 0 && g_curr.vga_y <= 40) ? (int)g_curr.vga_y : 32;
+        int src_vx = (g_curr.valid && g_curr.vga_x <= 32) ? (int)g_curr.vga_x : 16;
         int out_fb_h = hud_h + SCENE_VP_H;
         if (wide_w >= SCENE_VP_W && out_fb_h <= max_fb_h) {
-            int hud_x = (wide_w - SCENE_VP_W) / 2;
-            int src_vx = (int)g_curr.vga_x;
+            compose_widescreen_hud(vram, start_off, pal, src_vx, hud_h, wide_w, out_rgba);
 
-            for (int y = 0; y < hud_h; y++) {
-                uint32_t *dst_row = &out_rgba[y * wide_w];
-                for (int x = 0; x < wide_w; x++) {
-                    dst_row[x] = 0xFF000000U;
-                }
-                for (int x = 0; x < SCENE_VP_W; x++) {
-                    int sx = src_vx + x;
-                    if (sx >= 0 && sx < 320) {
-                        uint8_t idx = vram[(start_off + (uint16_t)(y * 320 + sx)) & 0xFFFFU];
-                        uint8_t r = pal[idx][0];
-                        uint8_t g = pal[idx][1];
-                        uint8_t b = pal[idx][2];
-                        dst_row[hud_x + x] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+            uint16_t cur_d86 = mem_r16(c, SEG_OFF(ZX_SEG, 0x0D86U));
+            int is_pre_fade = g_in_level_loop &&
+                              (!g_curr.valid || g_curr.mode != SCENE_MODE_LEVEL ||
+                               (cur_d86 != 0 && (cur_d86 >> 8) == 0));
+
+            if (is_pre_fade) {
+                for (int y = hud_h; y < out_fb_h; y++) {
+                    uint32_t *dst_row = &out_rgba[y * wide_w];
+                    for (int x = 0; x < wide_w; x++) {
+                        dst_row[x] = 0xFF000000U;
                     }
                 }
-            }
+            } else {
+                double eff_alpha = (g_in_wait && g_wait_allow_interp && !scene_is_overlay_active(c))
+                                   ? alpha : 1.0;
+                scene_render_viewport(c, &g_prev, &g_curr, eff_alpha, s_vp_buf, wide_w, SCENE_VP_H);
 
-            double eff_alpha = (scene_is_paused_in_level(c) || !g_in_wait) ? 1.0 : alpha;
-            scene_render_viewport(c, &g_prev, &g_curr, eff_alpha, s_vp_buf, wide_w, SCENE_VP_H);
+                uint16_t d86 = (g_curr.mode == SCENE_MODE_LEVEL) ? cur_d86 : 0;
+                if (d86 != 0) {
+                    uint16_t pat_seg = mem_r16(c, SEG_OFF(ZX_SEG, 0x0730U));
+                    uint16_t pat_off = mem_r16(c, SEG_OFF(ZX_SEG, 0x0D88U));
+                    uint8_t step = (uint8_t)(d86 >> 8);
+                    for (int y = 0; y < SCENE_VP_H; y++) {
+                        const uint8_t *src_row = &s_vp_buf[y * wide_w];
+                        uint32_t *dst_row = &out_rgba[(hud_h + y) * wide_w];
+                        uint16_t pat_row = (uint16_t)(pat_off + (uint16_t)((y & 7) * 8));
+                        for (int x = 0; x < wide_w; x++) {
+                            uint8_t thr = mem_r8(c, SEG_OFF(pat_seg, (uint16_t)(pat_row + (uint16_t)(x & 7))));
+                            if (step == 0 || thr > step) {
+                                dst_row[x] = 0xFF000000U;
+                            } else {
+                                uint8_t idx = src_row[x];
+                                uint8_t r = pal[idx][0];
+                                uint8_t g = pal[idx][1];
+                                uint8_t b = pal[idx][2];
+                                dst_row[x] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+                            }
+                        }
+                    }
+                } else {
+                    for (int y = 0; y < SCENE_VP_H; y++) {
+                        const uint8_t *src_row = &s_vp_buf[y * wide_w];
+                        uint32_t *dst_row = &out_rgba[(hud_h + y) * wide_w];
+                        for (int x = 0; x < wide_w; x++) {
+                            uint8_t idx = src_row[x];
+                            uint8_t r = pal[idx][0];
+                            uint8_t g = pal[idx][1];
+                            uint8_t b = pal[idx][2];
+                            dst_row[x] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+                        }
+                    }
+                }
 
-            for (int y = 0; y < SCENE_VP_H; y++) {
-                const uint8_t *src_row = &s_vp_buf[y * wide_w];
-                uint32_t *dst_row = &out_rgba[(hud_h + y) * wide_w];
-                for (int x = 0; x < wide_w; x++) {
-                    uint8_t idx = src_row[x];
-                    uint8_t r = pal[idx][0];
-                    uint8_t g = pal[idx][1];
-                    uint8_t b = pal[idx][2];
-                    dst_row[x] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+                if (g_curr.mode == SCENE_MODE_LEVEL) {
+                    overlay_bottom_status_text(vram, start_off, pal, wide_w, out_fb_h, out_rgba);
                 }
             }
 
