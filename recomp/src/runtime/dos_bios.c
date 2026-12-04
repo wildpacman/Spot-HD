@@ -526,3 +526,53 @@ const char *dos_get_current_ems_xed_name(void) {
     }
     return NULL;
 }
+
+void dos_save_state(CpuState *c, DosSaveState *out_meta, uint8_t *out_ems_pages, uint32_t *out_ems_page_count) {
+    for (int phys = 0; phys < 4; phys++) {
+        ems_flush_phys(c, phys);
+    }
+    if (out_meta) {
+        out_meta->heap_top = g_heap_top;
+        out_meta->ems_allocated = g_ems_allocated;
+        for (int i = 0; i < 4; i++) {
+            out_meta->ems_phys_map[i] = g_ems_phys_map[i];
+        }
+        memcpy(out_meta->last_opened_xed, g_last_opened_xed, sizeof(g_last_opened_xed));
+        memcpy(out_meta->ems_page_xed, g_ems_page_xed, sizeof(g_ems_page_xed));
+    }
+    uint32_t cnt = g_ems_allocated;
+    if (cnt > EMS_MAX_PAGES) cnt = EMS_MAX_PAGES;
+    if (out_ems_pages && cnt > 0) {
+        memcpy(out_ems_pages, g_ems_pages[0], (size_t)cnt * EMS_PAGE_SIZE);
+    }
+    if (out_ems_page_count) {
+        *out_ems_page_count = cnt;
+    }
+}
+
+int dos_load_state(CpuState *c, const DosSaveState *in_meta, const uint8_t *in_ems_pages, uint32_t in_ems_page_count) {
+    (void)c;
+    if (!in_meta || in_ems_page_count > EMS_MAX_PAGES) return 0;
+
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (g_files[i]) {
+            fclose(g_files[i]);
+            g_files[i] = NULL;
+        }
+    }
+
+    g_heap_top = in_meta->heap_top;
+    g_ems_allocated = in_meta->ems_allocated;
+    if (g_ems_allocated > EMS_MAX_PAGES) g_ems_allocated = EMS_MAX_PAGES;
+    for (int i = 0; i < 4; i++) {
+        g_ems_phys_map[i] = in_meta->ems_phys_map[i];
+    }
+    memcpy(g_last_opened_xed, in_meta->last_opened_xed, sizeof(g_last_opened_xed));
+    memcpy(g_ems_page_xed, in_meta->ems_page_xed, sizeof(g_ems_page_xed));
+
+    memset(g_ems_pages, 0, sizeof(g_ems_pages));
+    if (in_ems_pages && in_ems_page_count > 0) {
+        memcpy(g_ems_pages[0], in_ems_pages, (size_t)in_ems_page_count * EMS_PAGE_SIZE);
+    }
+    return 1;
+}

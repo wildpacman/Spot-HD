@@ -84,11 +84,24 @@ void scene_on_spawn_window(CpuState *c);
 void scene_on_despawn_check(CpuState *c);
 
 /* Query & rendering API */
+int  scene_is_in_level(void);
 int  scene_is_in_gameplay_wait(void);
 int  scene_can_interpolate(void);
 int  scene_is_paused_in_level(const CpuState *c);
 int  scene_is_overlay_active(const CpuState *c);
 int  scene_can_widescreen(const CpuState *c);
+
+typedef struct SceneSaveState {
+    int           in_level_loop;
+    int           in_wait;
+    int           wait_allow_interp;
+    SceneSnapshot curr;
+    int           stage_count;
+    SceneSprite   stage_sprites[SCENE_MAX_SPRITES];
+} SceneSaveState;
+
+void scene_save_state(SceneSaveState *out);
+void scene_load_state(const SceneSaveState *in);
 
 void scene_render_viewport(const CpuState *c,
                            const SceneSnapshot *prev,

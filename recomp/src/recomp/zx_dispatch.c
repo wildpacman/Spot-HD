@@ -1,6 +1,7 @@
 #include "recomp.h"
 #include "../runtime/video.h"
 #include "../runtime/audio.h"
+#include "../runtime/savestate.h"
 #include <stdio.h>
 
 static inline uint16_t zx_step_chunk(CpuState *c, uint16_t ip, uint16_t last_ip) {
@@ -3150,6 +3151,9 @@ void zx_run(CpuState *c, uint16_t entry_ip) {
     uint32_t steps = 0;
     c->running = 1;
     while (c->running) {
+        if (savestate_has_pending()) {
+            savestate_process_pending(c, &ip, &last_ip);
+        }
         uint16_t next_ip = zx_step_chunk(c, ip, last_ip);
         last_ip = ip;
         ip = next_ip;

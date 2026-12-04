@@ -37,6 +37,13 @@ static uint16_t      g_ws_max_active_objs = 0;
 static int           g_ws_last_wide_w = 0;
 static int           g_ws_last_wide_h = 0;
 
+static uint16_t      g_art_cache_seg = 0;
+static uint16_t      g_art_cache_stride = 0;
+static uint16_t      g_art_cache_rows = 0;
+static uint16_t      g_art_cache_theme = 0;
+static int32_t       g_art_cache_left = 0;
+static int32_t       g_art_cache_right = 0;
+
 static int16_t round_lerp_i16(int16_t a, int16_t b, double alpha) {
     if (a == b) return b;
     double v = (double)a + ((double)b - (double)a) * alpha;
@@ -86,9 +93,6 @@ static void compute_map_art_bounds(const CpuState *c,
                                    uint16_t map_seg, uint16_t map_stride,
                                    uint16_t map_rows, uint16_t theme,
                                    int32_t *out_left_x, int32_t *out_right_x) {
-    static uint16_t s_cached_seg = 0, s_cached_stride = 0, s_cached_rows = 0, s_cached_theme = 0;
-    static int32_t s_cached_left = 0, s_cached_right = 0;
-
     int cols = (int)map_stride / 2;
     int rows = (int)map_rows;
     if (map_seg == 0 || cols <= 0 || rows <= 0) {
@@ -97,10 +101,10 @@ static void compute_map_art_bounds(const CpuState *c,
         return;
     }
 
-    if (map_seg == s_cached_seg && map_stride == s_cached_stride &&
-        map_rows == s_cached_rows && theme == s_cached_theme) {
-        *out_left_x = s_cached_left;
-        *out_right_x = s_cached_right;
+    if (map_seg == g_art_cache_seg && map_stride == g_art_cache_stride &&
+        map_rows == g_art_cache_rows && theme == g_art_cache_theme) {
+        *out_left_x = g_art_cache_left;
+        *out_right_x = g_art_cache_right;
         return;
     }
 
@@ -144,15 +148,15 @@ static void compute_map_art_bounds(const CpuState *c,
         last_col = cols - 1;
     }
 
-    s_cached_seg = map_seg;
-    s_cached_stride = map_stride;
-    s_cached_rows = map_rows;
-    s_cached_theme = theme;
-    s_cached_left = (int32_t)first_col * 16;
-    s_cached_right = (int32_t)(last_col + 1) * 16;
+    g_art_cache_seg = map_seg;
+    g_art_cache_stride = map_stride;
+    g_art_cache_rows = map_rows;
+    g_art_cache_theme = theme;
+    g_art_cache_left = (int32_t)first_col * 16;
+    g_art_cache_right = (int32_t)(last_col + 1) * 16;
 
-    *out_left_x = s_cached_left;
-    *out_right_x = s_cached_right;
+    *out_left_x = g_art_cache_left;
+    *out_right_x = g_art_cache_right;
 }
 
 static void get_effective_cam_bounds(const CpuState *c,
@@ -222,6 +226,12 @@ void scene_init(int verify_mode, int verify_widescreen) {
     g_ws_max_active_objs = 0;
     g_ws_last_wide_w = 0;
     g_ws_last_wide_h = 0;
+    g_art_cache_seg = 0;
+    g_art_cache_stride = 0;
+    g_art_cache_rows = 0;
+    g_art_cache_theme = 0;
+    g_art_cache_left = 0;
+    g_art_cache_right = 0;
 }
 
 void scene_set_widescreen_width(int target_vp_w) {
@@ -1365,4 +1375,39 @@ int scene_verify_widescreen_ok(void) {
             g_ws_margin_nonblack >= 200 &&
             g_ws_hud_nonblack >= 200 &&
             g_ws_max_active_objs < 55);
+}
+
+int scene_is_in_level(void) {
+    return g_in_level_loop;
+}
+
+void scene_save_state(SceneSaveState *out) {
+    if (!out) return;
+    out->in_level_loop = g_in_level_loop;
+    out->in_wait = g_in_wait;
+    out->wait_allow_interp = g_wait_allow_interp;
+    out->curr = g_curr;
+    int sc = g_stage_count;
+    if (sc < 0) sc = 0;
+    if (sc > SCENE_MAX_SPRITES) sc = SCENE_MAX_SPRITES;
+    out->stage_count = sc;
+    memcpy(out->stage_sprites, g_stage_sprites, sizeof(g_stage_sprites));
+}
+
+void scene_load_state(const SceneSaveState *in) {
+    if (!in) return;
+    g_in_level_loop = in->in_level_loop;
+    g_in_wait = in->in_wait;
+    g_wait_allow_interp = in->wait_allow_interp;
+    g_curr = in->curr;
+    g_prev = in->curr;
+    memset(&g_prev2, 0, sizeof(g_prev2));
+    g_stage_count = (in->stage_count >= 0 && in->stage_count <= SCENE_MAX_SPRITES) ? in->stage_count : 0;
+    memcpy(g_stage_sprites, in->stage_sprites, sizeof(g_stage_sprites));
+    g_art_cache_seg = 0;
+    g_art_cache_stride = 0;
+    g_art_cache_rows = 0;
+    g_art_cache_theme = 0;
+    g_art_cache_left = 0;
+    g_art_cache_right = 0;
 }

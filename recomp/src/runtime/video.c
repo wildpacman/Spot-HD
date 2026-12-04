@@ -1,6 +1,8 @@
 #include "video.h"
 #include "gl_renderer.h"
 #include "osd.h"
+#include "menu.h"
+#include "savestate.h"
 #include "input.h"
 #include "audio.h"
 #include "scene.h"
@@ -557,6 +559,27 @@ static int handle_hotkey_event(const SDL_Event *ev) {
     }
 
     switch (sym) {
+        case SDLK_F1:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) menu_toggle();
+            return 1;
+        case SDLK_F5:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                if (mod & KMOD_SHIFT) {
+                    int s = g_cfg->save_slot + 1;
+                    if (s > SAVESTATE_SLOTS) s = 1;
+                    g_cfg->save_slot = s;
+                    g_cfg->dirty = 1;
+                    osd_notify("Save Slot: %d", s);
+                } else {
+                    savestate_request_save(g_cfg->save_slot);
+                }
+            }
+            return 1;
+        case SDLK_F9:
+            if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+                savestate_request_load(g_cfg->save_slot);
+            }
+            return 1;
         case SDLK_F11:
             if (ev->type == SDL_KEYDOWN && !ev->key.repeat) toggle_fullscreen();
             return 1;
@@ -696,12 +719,18 @@ static void run_one_sim_tick(CpuState *c) {
             return;
         }
         if (handle_hotkey_event(&ev)) {
+            if (menu_is_open()) return;
             continue;
         }
         input_handle_sdl_event(c, &ev);
     }
     input_poll_controller(c);
+    if (input_poll_menu_toggle()) {
+        menu_open();
+        return;
+    }
     audio_tick_sync(c);
+    input_track_damage_rumble(c, scene_is_in_level());
 
     if (mem_r8(c, SEG_OFF(ZX_SEG, 0x0144)) != 0) {
         zx_invoke_irq0(c);
@@ -729,10 +758,58 @@ static double compute_interp_alpha(double now_ns) {
     return a;
 }
 
+static void run_menu_loop(CpuState *c) {
+    double frozen_alpha = compute_interp_alpha(get_now_ns());
+    audio_set_paused(1);
+    input_release_all(c);
+
+    while (c->running && menu_is_open()) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                c->running = 0;
+                break;
+            }
+            if (!menu_is_capturing() && ev.type == SDL_KEYDOWN && !ev.key.repeat) {
+                SDL_Keycode sym = ev.key.keysym.sym;
+                uint16_t mod = ev.key.keysym.mod;
+                if (sym == SDLK_F11 || (sym == SDLK_RETURN && (mod & KMOD_ALT))) {
+                    toggle_fullscreen();
+                    continue;
+                }
+                if (sym == SDLK_F12) {
+                    save_screenshot();
+                    continue;
+                }
+            }
+            menu_handle_event(c, &ev);
+        }
+        if (!c->running || !menu_is_open()) break;
+
+        menu_poll_gamepad(c);
+        if (!menu_is_open()) break;
+
+        render_frame(c, frozen_alpha, 1);
+        if (!g_effective_vsync) {
+            SDL_Delay(12);
+        }
+    }
+
+    audio_set_paused(0);
+    input_release_all(c);
+
+    double now = get_now_ns();
+    g_sim_clock_ns = now;
+    g_next_sim_ns = now + SIM_TICK_NS;
+    g_last_present_ns = now;
+    g_next_present_ns = now;
+}
+
 static void step_frame(CpuState *c, int wait_vsync) {
     if (g_smoke_frames > 0) {
         g_frame_count++;
         inject_smoke_inputs(c, g_frame_count);
+        savestate_smoke_on_frame(c, g_frame_count);
         audio_tick_sync(c);
         if (mem_r8(c, SEG_OFF(ZX_SEG, 0x0144)) != 0) {
             zx_invoke_irq0(c);
@@ -742,6 +819,11 @@ static void step_frame(CpuState *c, int wait_vsync) {
             c->running = 0;
         }
         return;
+    }
+
+    if (menu_is_open()) {
+        run_menu_loop(c);
+        if (!c->running || savestate_has_pending()) return;
     }
 
     int ran_sim_for_wait = 0;
@@ -764,6 +846,13 @@ static void step_frame(CpuState *c, int wait_vsync) {
             sim_steps++;
             ran_sim_for_wait = 1;
             if (!c->running) return;
+            if (menu_is_open()) {
+                run_menu_loop(c);
+                if (!c->running || savestate_has_pending()) return;
+                now_ns = get_now_ns();
+                break;
+            }
+            if (savestate_has_pending()) return;
 
             if (scene_is_in_gameplay_wait()) {
                 uint16_t cur_t = mem_r16(c, SEG_OFF(ZX_SEG, 0x02B6U));
@@ -813,6 +902,12 @@ static void step_frame(CpuState *c, int wait_vsync) {
                 post_steps++;
                 ran_sim_for_wait = 1;
                 if (!c->running) return;
+                if (menu_is_open()) {
+                    run_menu_loop(c);
+                    if (!c->running || savestate_has_pending()) return;
+                    break;
+                }
+                if (savestate_has_pending()) return;
                 if (scene_is_in_gameplay_wait()) {
                     uint16_t cur_t = mem_r16(c, SEG_OFF(ZX_SEG, 0x02B6U));
                     uint16_t tgt_t = mem_r16(c, SEG_OFF(ZX_SEG, 0x02B8U));
@@ -1103,4 +1198,73 @@ uint16_t video_get_crtc_start(void) {
 
 uint64_t video_get_frame_count(void) {
     return g_frame_count;
+}
+
+void video_save_state(VideoSaveState *out) {
+    if (!out) return;
+    memcpy(out->pal, g_pal, sizeof(g_pal));
+    out->dac_w_idx = g_dac_w_idx;
+    out->dac_w_comp = g_dac_w_comp;
+    out->dac_r_idx = g_dac_r_idx;
+    out->dac_r_comp = g_dac_r_comp;
+    out->crtc_idx = g_crtc_idx;
+    memcpy(out->crtc_regs, g_crtc_regs, sizeof(g_crtc_regs));
+    out->attr_flip = g_attr_flip;
+    out->attr_idx = g_attr_idx;
+    out->overscan = g_overscan;
+    out->mode = g_mode;
+    out->vblank_polls = g_vblank_polls;
+    out->in_vblank = g_in_vblank;
+}
+
+void video_load_state(const VideoSaveState *in) {
+    if (!in) return;
+    memcpy(g_pal, in->pal, sizeof(g_pal));
+    g_dac_w_idx = in->dac_w_idx;
+    g_dac_w_comp = in->dac_w_comp;
+    g_dac_r_idx = in->dac_r_idx;
+    g_dac_r_comp = in->dac_r_comp;
+    g_crtc_idx = in->crtc_idx;
+    memcpy(g_crtc_regs, in->crtc_regs, sizeof(g_crtc_regs));
+    g_attr_flip = in->attr_flip;
+    g_attr_idx = in->attr_idx;
+    g_overscan = in->overscan;
+    g_mode = in->mode;
+    g_vblank_polls = in->vblank_polls;
+    g_in_vblank = in->in_vblank;
+
+    double now = get_now_ns();
+    g_sim_clock_ns = now;
+    g_next_sim_ns = now + SIM_TICK_NS;
+    g_logic_tick_start_ns = now;
+    g_wait_exit_ns = -1.0e18;
+    g_wait_exit_interp = 0;
+    g_last_present_ns = now;
+    g_next_present_ns = now;
+}
+
+int video_should_skip_intro(void) {
+    return (g_cfg && g_cfg->skip_intro) ? 1 : 0;
+}
+
+void video_set_fullscreen(int fs) {
+    int want = fs ? 1 : 0;
+    g_fullscreen = want;
+    if (g_cfg) g_cfg->fullscreen = want;
+    if (g_win) {
+        SDL_SetWindowFullscreen(g_win, want ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    }
+}
+
+void video_apply_config_from_menu(void) {
+    if (g_win && (g_cfg->fullscreen ? 1 : 0) != g_fullscreen) {
+        video_set_fullscreen(g_cfg->fullscreen);
+    }
+    apply_display_pacing();
+    int ww = 0, wh = 0;
+    if (g_win) {
+        if (g_use_gl) SDL_GL_GetDrawableSize(g_win, &ww, &wh);
+        else if (g_ren) SDL_GetRendererOutputSize(g_ren, &ww, &wh);
+    }
+    scene_set_widescreen_width(compute_target_widescreen_width(ww, wh));
 }

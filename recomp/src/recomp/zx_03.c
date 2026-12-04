@@ -300,6 +300,7 @@ L_2ea5:
 L_2ead:
     return pop16(c);
 L_2eae:
+    if (video_should_skip_intro()) { return pop16(c); }
     c->ax = (uint16_t)(mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x736))));
     c->dx = (uint16_t)(mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x2a4))));
     push16(c, 0x2eba); return 0xd67e;
@@ -341,6 +342,7 @@ L_2efa:
 L_2efc:
     push16(c, 0x2eff); return 0xebe6;
 L_2eff:
+    if (video_should_skip_intro()) { return pop16(c); }
     c->dx = (uint16_t)(0xc6bU);
     c->ax = (uint16_t)(mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x126))));
     mem_w16(c, SEG_OFF(c->cs, (uint16_t)(0x436)), c->ax);

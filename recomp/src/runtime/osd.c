@@ -1,4 +1,5 @@
 #include "osd.h"
+#include "menu.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -168,16 +169,76 @@ static void draw_char_2x(int x, int y, unsigned char ch, uint32_t col) {
     }
 }
 
-static void draw_text_2x(int x, int y, const char *s, uint8_t alpha_scale) {
-    uint32_t shadow = scale_alpha(rgba_pack(0, 0, 0, 220), alpha_scale);
-    uint32_t fg = scale_alpha(rgba_pack(255, 255, 255, 255), alpha_scale);
+static void draw_char_1x(int x, int y, unsigned char ch, uint32_t col) {
+    if (ch < 32 || ch > 126) ch = '?';
+    const uint8_t *glyph = g_font8x8[ch - 32];
+    for (int r = 0; r < 8; r++) {
+        uint8_t bits = glyph[r];
+        if (!bits) continue;
+        int py = y + r;
+        if (py < 0 || py >= OSD_H) continue;
+        for (int c = 0; c < 8; c++) {
+            if (bits & (0x80U >> c)) {
+                int px = x + c;
+                if (px >= 0 && px < OSD_W) {
+                    g_osd_pixels[py * OSD_W + px] = col;
+                }
+            }
+        }
+    }
+}
+
+uint32_t osd_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    return rgba_pack(r, g, b, a);
+}
+
+void osd_draw_rect(int x, int y, int w, int h, uint32_t col) {
+    draw_rect(x, y, w, h, col);
+}
+
+void osd_draw_box(int x, int y, int w, int h, uint32_t bg, uint32_t border) {
+    if (w < 2 || h < 2) return;
+    draw_rect(x + 1, y + 1, w - 2, h - 2, bg);
+    draw_rect(x, y, w, 1, border);
+    draw_rect(x, y + h - 1, w, 1, border);
+    draw_rect(x, y + 1, 1, h - 2, border);
+    draw_rect(x + w - 1, y + 1, 1, h - 2, border);
+}
+
+void osd_draw_text_1x(int x, int y, const char *s, uint32_t fg, uint32_t shadow) {
+    if (!s) return;
     int cx = x;
     while (*s) {
-        draw_char_2x(cx + 1, y + 1, (unsigned char)*s, shadow);
+        if ((shadow >> 24) != 0) {
+            draw_char_1x(cx + 1, y + 1, (unsigned char)*s, shadow);
+        }
+        draw_char_1x(cx, y, (unsigned char)*s, fg);
+        cx += 8;
+        s++;
+    }
+}
+
+void osd_draw_text_2x_color(int x, int y, const char *s, uint32_t fg, uint32_t shadow) {
+    if (!s) return;
+    int cx = x;
+    while (*s) {
+        if ((shadow >> 24) != 0) {
+            draw_char_2x(cx + 1, y + 1, (unsigned char)*s, shadow);
+        }
         draw_char_2x(cx, y, (unsigned char)*s, fg);
         cx += 16;
         s++;
     }
+}
+
+void osd_mark_dirty(void) {
+    g_dirty = 1;
+}
+
+static void draw_text_2x(int x, int y, const char *s, uint8_t alpha_scale) {
+    uint32_t shadow = scale_alpha(rgba_pack(0, 0, 0, 220), alpha_scale);
+    uint32_t fg = scale_alpha(rgba_pack(255, 255, 255, 255), alpha_scale);
+    osd_draw_text_2x_color(x, y, s, fg, shadow);
 }
 
 void osd_init(void) {
@@ -207,7 +268,9 @@ void osd_update(double dt_sec, double fps, int show_fps,
     if (dt_sec > 0.25) dt_sec = 0.25;
 
     int prev_visible = g_visible;
-    int need_redraw = g_dirty;
+    int menu_open = menu_is_open();
+    int menu_dirty = menu_consume_dirty();
+    int need_redraw = g_dirty || menu_dirty;
 
     int toast_alpha = 0;
     if (g_toast_timer > 0.0) {
@@ -241,7 +304,7 @@ void osd_update(double dt_sec, double fps, int show_fps,
         need_redraw = 1;
     }
 
-    g_visible = (toast_alpha > 0) || (g_fps_line[0] != '\0');
+    g_visible = menu_open || (toast_alpha > 0) || (g_fps_line[0] != '\0');
     if (g_visible != prev_visible) {
         need_redraw = 1;
     }
@@ -249,6 +312,10 @@ void osd_update(double dt_sec, double fps, int show_fps,
     if (!need_redraw) return;
 
     memset(g_osd_pixels, 0, sizeof(g_osd_pixels));
+
+    if (menu_open) {
+        menu_render();
+    }
 
     if (toast_alpha > 0 && g_toast_msg[0] != '\0') {
         int len = (int)strlen(g_toast_msg);

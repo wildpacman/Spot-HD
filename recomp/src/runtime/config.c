@@ -1,4 +1,5 @@
 #include "config.h"
+#include <SDL.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +49,23 @@ static int clamp_int(int v, int lo, int hi) {
     return v;
 }
 
+void config_set_control_defaults(RemasterConfig *cfg) {
+    if (!cfg) return;
+    cfg->key_bind[ACTION_LEFT]  = SDL_SCANCODE_LEFT;
+    cfg->key_bind[ACTION_RIGHT] = SDL_SCANCODE_RIGHT;
+    cfg->key_bind[ACTION_UP]    = SDL_SCANCODE_UP;
+    cfg->key_bind[ACTION_DOWN]  = SDL_SCANCODE_DOWN;
+    cfg->key_bind[ACTION_JUMP]  = SDL_SCANCODE_SPACE;
+    cfg->key_bind[ACTION_FIRE]  = SDL_SCANCODE_LCTRL;
+    cfg->key_bind[ACTION_PAUSE] = SDL_SCANCODE_P;
+
+    cfg->pad_bind[PAD_ACTION_JUMP]  = SDL_CONTROLLER_BUTTON_A;
+    cfg->pad_bind[PAD_ACTION_FIRE]  = SDL_CONTROLLER_BUTTON_X;
+    cfg->pad_bind[PAD_ACTION_PAUSE] = SDL_CONTROLLER_BUTTON_BACK;
+
+    cfg->rumble = 1;
+}
+
 void config_set_defaults(RemasterConfig *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
@@ -70,6 +88,10 @@ void config_set_defaults(RemasterConfig *cfg) {
     cfg->widescreen = WIDESCREEN_OFF;
     cfg->target_fps = 0;
     cfg->interpolation = 1;
+    cfg->skip_intro = 0;
+    cfg->save_slot = 1;
+
+    config_set_control_defaults(cfg);
 
     cfg->dirty = 0;
 }
@@ -201,6 +223,107 @@ int config_parse_widescreen(const char *s, WidescreenMode *out) {
     return 0;
 }
 
+const char *config_action_name(GameAction action) {
+    switch (action) {
+        case ACTION_LEFT:  return "Key Left";
+        case ACTION_RIGHT: return "Key Right";
+        case ACTION_UP:    return "Key Up";
+        case ACTION_DOWN:  return "Key Down";
+        case ACTION_JUMP:  return "Key Jump";
+        case ACTION_FIRE:  return "Key Fire";
+        case ACTION_PAUSE: return "Key Pause";
+        default:           return "Unknown";
+    }
+}
+
+const char *config_pad_action_name(PadAction action) {
+    switch (action) {
+        case PAD_ACTION_JUMP:  return "Pad Jump";
+        case PAD_ACTION_FIRE:  return "Pad Fire";
+        case PAD_ACTION_PAUSE: return "Pad Pause";
+        default:               return "Unknown";
+    }
+}
+
+const char *config_scancode_name(int scancode) {
+    if (scancode <= 0 || scancode >= SDL_NUM_SCANCODES) return "Unbound";
+    const char *name = SDL_GetScancodeName((SDL_Scancode)scancode);
+    return (name && name[0]) ? name : "Unknown";
+}
+
+int config_parse_scancode(const char *s, int *out_scancode) {
+    if (!s || !*s || !out_scancode) return 0;
+    SDL_Scancode sc = SDL_GetScancodeFromName(s);
+    if (sc > SDL_SCANCODE_UNKNOWN && sc < SDL_NUM_SCANCODES) {
+        *out_scancode = (int)sc;
+        return 1;
+    }
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end && *end == '\0' && v > 0 && v < SDL_NUM_SCANCODES) {
+        *out_scancode = (int)v;
+        return 1;
+    }
+    return 0;
+}
+
+const char *config_pad_button_name(int button) {
+    if (button < 0 || button >= SDL_CONTROLLER_BUTTON_MAX) return "Unbound";
+    switch ((SDL_GameControllerButton)button) {
+        case SDL_CONTROLLER_BUTTON_A:             return "A";
+        case SDL_CONTROLLER_BUTTON_B:             return "B";
+        case SDL_CONTROLLER_BUTTON_X:             return "X";
+        case SDL_CONTROLLER_BUTTON_Y:             return "Y";
+        case SDL_CONTROLLER_BUTTON_BACK:          return "Back";
+        case SDL_CONTROLLER_BUTTON_GUIDE:         return "Guide";
+        case SDL_CONTROLLER_BUTTON_START:         return "Start";
+        case SDL_CONTROLLER_BUTTON_LEFTSTICK:     return "L3";
+        case SDL_CONTROLLER_BUTTON_RIGHTSTICK:    return "R3";
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return "LB";
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return "RB";
+        case SDL_CONTROLLER_BUTTON_DPAD_UP:       return "D-Up";
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:     return "D-Down";
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT:     return "D-Left";
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:    return "D-Right";
+        default: {
+            const char *name = SDL_GameControllerGetStringForButton((SDL_GameControllerButton)button);
+            return (name && name[0]) ? name : "Unknown";
+        }
+    }
+}
+
+int config_parse_pad_button(const char *s, int *out_button) {
+    if (!s || !*s || !out_button) return 0;
+    SDL_GameControllerButton btn = SDL_GameControllerGetButtonFromString(s);
+    if (btn != SDL_CONTROLLER_BUTTON_INVALID && btn >= 0 && btn < SDL_CONTROLLER_BUTTON_MAX) {
+        *out_button = (int)btn;
+        return 1;
+    }
+    if (str_ieq(s, "A"))      { *out_button = SDL_CONTROLLER_BUTTON_A; return 1; }
+    if (str_ieq(s, "B"))      { *out_button = SDL_CONTROLLER_BUTTON_B; return 1; }
+    if (str_ieq(s, "X"))      { *out_button = SDL_CONTROLLER_BUTTON_X; return 1; }
+    if (str_ieq(s, "Y"))      { *out_button = SDL_CONTROLLER_BUTTON_Y; return 1; }
+    if (str_ieq(s, "Back"))   { *out_button = SDL_CONTROLLER_BUTTON_BACK; return 1; }
+    if (str_ieq(s, "Guide"))  { *out_button = SDL_CONTROLLER_BUTTON_GUIDE; return 1; }
+    if (str_ieq(s, "Start"))  { *out_button = SDL_CONTROLLER_BUTTON_START; return 1; }
+    if (str_ieq(s, "L3"))     { *out_button = SDL_CONTROLLER_BUTTON_LEFTSTICK; return 1; }
+    if (str_ieq(s, "R3"))     { *out_button = SDL_CONTROLLER_BUTTON_RIGHTSTICK; return 1; }
+    if (str_ieq(s, "LB"))     { *out_button = SDL_CONTROLLER_BUTTON_LEFTSHOULDER; return 1; }
+    if (str_ieq(s, "RB"))     { *out_button = SDL_CONTROLLER_BUTTON_RIGHTSHOULDER; return 1; }
+    if (str_ieq(s, "D-Up"))   { *out_button = SDL_CONTROLLER_BUTTON_DPAD_UP; return 1; }
+    if (str_ieq(s, "D-Down")) { *out_button = SDL_CONTROLLER_BUTTON_DPAD_DOWN; return 1; }
+    if (str_ieq(s, "D-Left")) { *out_button = SDL_CONTROLLER_BUTTON_DPAD_LEFT; return 1; }
+    if (str_ieq(s, "D-Right")){ *out_button = SDL_CONTROLLER_BUTTON_DPAD_RIGHT; return 1; }
+
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end && *end == '\0' && v >= 0 && v < SDL_CONTROLLER_BUTTON_MAX) {
+        *out_button = (int)v;
+        return 1;
+    }
+    return 0;
+}
+
 int config_load(RemasterConfig *cfg, const char *path) {
     if (!cfg || !path) return 0;
     FILE *fp = fopen(path, "r");
@@ -271,6 +394,39 @@ int config_load(RemasterConfig *cfg, const char *path) {
                 cfg->target_fps = clamp_int(iv, 0, 240);
             } else if (str_ieq(key, "interpolation") && parse_bool_or_int(val, &iv)) {
                 cfg->interpolation = iv ? 1 : 0;
+            } else if (str_ieq(key, "skip_intro") && parse_bool_or_int(val, &iv)) {
+                cfg->skip_intro = iv ? 1 : 0;
+            } else if (str_ieq(key, "save_slot") && parse_bool_or_int(val, &iv)) {
+                cfg->save_slot = clamp_int(iv, 1, 5);
+            }
+        } else if (str_ieq(section, "controls")) {
+            static const char *const key_names[ACTION_COUNT] = {
+                "key_left", "key_right", "key_up", "key_down",
+                "key_jump", "key_fire", "key_pause"
+            };
+            static const char *const pad_names[PAD_ACTION_COUNT] = {
+                "pad_jump", "pad_fire", "pad_pause"
+            };
+            int parsed = 0;
+            int matched = 0;
+            for (int i = 0; i < ACTION_COUNT; i++) {
+                if (str_ieq(key, key_names[i])) {
+                    if (config_parse_scancode(val, &parsed)) cfg->key_bind[i] = parsed;
+                    matched = 1;
+                    break;
+                }
+            }
+            if (!matched) {
+                for (int i = 0; i < PAD_ACTION_COUNT; i++) {
+                    if (str_ieq(key, pad_names[i])) {
+                        if (config_parse_pad_button(val, &parsed)) cfg->pad_bind[i] = parsed;
+                        matched = 1;
+                        break;
+                    }
+                }
+            }
+            if (!matched && str_ieq(key, "rumble") && parse_bool_or_int(val, &iv)) {
+                cfg->rumble = iv ? 1 : 0;
             }
         }
     }
@@ -307,6 +463,25 @@ int config_save(const RemasterConfig *cfg, const char *path) {
     fprintf(fp, "widescreen = %s\n", config_widescreen_key(cfg->widescreen));
     fprintf(fp, "target_fps = %d\n", cfg->target_fps);
     fprintf(fp, "interpolation = %d\n", cfg->interpolation ? 1 : 0);
+    fprintf(fp, "skip_intro = %d\n", cfg->skip_intro ? 1 : 0);
+    fprintf(fp, "save_slot = %d\n", clamp_int(cfg->save_slot, 1, 5));
+
+    fprintf(fp, "\n[controls]\n");
+    static const char *const key_names[ACTION_COUNT] = {
+        "key_left", "key_right", "key_up", "key_down",
+        "key_jump", "key_fire", "key_pause"
+    };
+    for (int i = 0; i < ACTION_COUNT; i++) {
+        fprintf(fp, "%s = %s\n", key_names[i], config_scancode_name(cfg->key_bind[i]));
+    }
+    static const char *const pad_names[PAD_ACTION_COUNT] = {
+        "pad_jump", "pad_fire", "pad_pause"
+    };
+    for (int i = 0; i < PAD_ACTION_COUNT; i++) {
+        const char *bn = SDL_GameControllerGetStringForButton((SDL_GameControllerButton)cfg->pad_bind[i]);
+        fprintf(fp, "%s = %s\n", pad_names[i], (bn && bn[0]) ? bn : config_pad_button_name(cfg->pad_bind[i]));
+    }
+    fprintf(fp, "rumble = %d\n", cfg->rumble ? 1 : 0);
 
     fclose(fp);
     return 1;

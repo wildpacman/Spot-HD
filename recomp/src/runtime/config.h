@@ -25,6 +25,24 @@ typedef enum WidescreenMode {
     WIDESCREEN_COUNT
 } WidescreenMode;
 
+typedef enum GameAction {
+    ACTION_LEFT = 0,
+    ACTION_RIGHT = 1,
+    ACTION_UP = 2,
+    ACTION_DOWN = 3,
+    ACTION_JUMP = 4,
+    ACTION_FIRE = 5,
+    ACTION_PAUSE = 6,
+    ACTION_COUNT
+} GameAction;
+
+typedef enum PadAction {
+    PAD_ACTION_JUMP = 0,
+    PAD_ACTION_FIRE = 1,
+    PAD_ACTION_PAUSE = 2,
+    PAD_ACTION_COUNT
+} PadAction;
+
 typedef struct RemasterConfig {
     /* Video */
     int scale;
@@ -36,7 +54,7 @@ typedef struct RemasterConfig {
     int show_fps;
     int use_opengl;
 
-    /* Audio (forward-compatible for Stage 3) */
+    /* Audio */
     int mute;
     int master_vol;
     int music_vol;
@@ -44,15 +62,23 @@ typedef struct RemasterConfig {
     int opl_stereo;
     int remaster_audio;
 
-    /* Gameplay (forward-compatible for Stages 4-6) */
+    /* Gameplay */
     WidescreenMode widescreen;
     int target_fps;
     int interpolation;
+    int skip_intro;
+    int save_slot;
+
+    /* Controls */
+    int key_bind[ACTION_COUNT];
+    int pad_bind[PAD_ACTION_COUNT];
+    int rumble;
 
     int dirty;
 } RemasterConfig;
 
 void config_set_defaults(RemasterConfig *cfg);
+void config_set_control_defaults(RemasterConfig *cfg);
 int config_load(RemasterConfig *cfg, const char *path);
 int config_save(const RemasterConfig *cfg, const char *path);
 
@@ -62,6 +88,13 @@ const char *config_aspect_name(AspectMode aspect);
 const char *config_aspect_key(AspectMode aspect);
 const char *config_widescreen_name(WidescreenMode mode);
 const char *config_widescreen_key(WidescreenMode mode);
+
+const char *config_action_name(GameAction action);
+const char *config_pad_action_name(PadAction action);
+const char *config_scancode_name(int scancode);
+int config_parse_scancode(const char *s, int *out_scancode);
+const char *config_pad_button_name(int button);
+int config_parse_pad_button(const char *s, int *out_button);
 
 int config_parse_filter(const char *s, VideoFilter *out);
 int config_parse_aspect(const char *s, AspectMode *out);

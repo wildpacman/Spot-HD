@@ -2,6 +2,7 @@
 #include "audio_ext.h"
 #include "opl2.h"
 #include "dos_bios.h"
+#include "input.h"
 #include <SDL.h>
 #include <math.h>
 #include <stdio.h>
@@ -90,6 +91,9 @@ static volatile int g_opl_ch0_is_sfx = 0;
 static int          g_mus_call_bx = -1;
 static int          g_mus_call_al = 0;
 static int          g_mus_in_overlay = 0;
+static int          g_cur_track_id = -1;
+static int          g_cur_track_overlay = 0;
+static int          g_cur_track_jingle = 0;
 
 /* Smoothed per-bus target gains */
 static float g_target_master = 1.0f;
@@ -503,6 +507,12 @@ void audio_apply_config(void) {
     unlock_audio();
 }
 
+void audio_set_paused(int paused) {
+    if (g_dev) {
+        SDL_PauseAudioDevice(g_dev, paused ? 1 : 0);
+    }
+}
+
 void audio_init(RemasterConfig *cfg, const char *data_dir, int headless) {
     if (!cfg) {
         config_set_defaults(&g_default_cfg);
@@ -517,6 +527,9 @@ void audio_init(RemasterConfig *cfg, const char *data_dir, int headless) {
     g_mus_call_bx = -1;
     g_mus_call_al = 0;
     g_mus_in_overlay = 0;
+    g_cur_track_id = -1;
+    g_cur_track_overlay = 0;
+    g_cur_track_jingle = 0;
     g_voc_plays = 0;
     g_voice_age_seq = 0;
     memset(g_voices, 0, sizeof(g_voices));
@@ -638,13 +651,11 @@ void audio_ctvoice_call(CpuState *c) {
                 if (pcm_len > VOC_MAX_SAMPLES) pcm_len = VOC_MAX_SAMPLES;
                 double rate = 1000000.0 / (double)(256 - sr);
 
-                /* Check for external HD WAV replacement on main thread before locking audio */
+                /* Check for external HD WAV replacement and SFX rumble on main thread before locking audio */
+                const char *xed_name = dos_get_current_ems_xed_name();
                 const ExtSfxSample *ext = NULL;
-                if (g_cfg->remaster_audio) {
-                    const char *xed_name = dos_get_current_ems_xed_name();
-                    if (xed_name) {
-                        ext = audio_ext_sfx_get(xed_name);
-                    }
+                if (g_cfg->remaster_audio && xed_name) {
+                    ext = audio_ext_sfx_get(xed_name);
                 }
 
                 static const float sfx_pans[SFX_MAX_VOICES] = {
@@ -704,7 +715,12 @@ void audio_ctvoice_call(CpuState *c) {
                     g_voc_plays++;
                 }
                 int active_now = any_voice_active_locked();
+                int played_now = v->active;
                 unlock_audio();
+
+                if (played_now && xed_name) {
+                    input_rumble_sfx(xed_name);
+                }
 
                 if (g_ct_status_seg) {
                     mem_w16(c, SEG_OFF(g_ct_status_seg, g_ct_status_off), active_now ? 1 : 0);
@@ -775,30 +791,101 @@ void audio_mus_int88_pre(CpuState *c) {
     g_mus_call_bx = (int)c->bx;
     g_mus_call_al = (int)c->al;
 
-    if (!g_cfg->remaster_audio) return;
-
     if (c->bx == 1) {
         int track_id = (int)(c->al & 0x7FU);
         int is_overlay = (c->al & 0x80U) != 0;
         if (track_id == 0x0D) {
-            audio_ext_music_stop();
-            g_ext_music_active = 0;
+            g_cur_track_id = -1;
+            g_cur_track_overlay = 0;
+            g_cur_track_jingle = 0;
             g_mus_in_overlay = 0;
-        } else {
-            int is_jingle = (track_id >= 2 && track_id <= 8) || is_overlay;
-            if (audio_ext_music_play(track_id, is_overlay, is_jingle)) {
-                g_ext_music_active = 1;
-                g_mus_in_overlay = is_overlay ? 1 : 0;
-            } else {
+            if (g_cfg->remaster_audio) {
                 audio_ext_music_stop();
                 g_ext_music_active = 0;
-                g_mus_in_overlay = 0;
+            }
+        } else {
+            int is_jingle = (track_id >= 2 && track_id <= 8) || is_overlay;
+            g_cur_track_id = track_id;
+            g_cur_track_overlay = is_overlay ? 1 : 0;
+            g_cur_track_jingle = is_jingle ? 1 : 0;
+            g_mus_in_overlay = is_overlay ? 1 : 0;
+            if (g_cfg->remaster_audio) {
+                if (audio_ext_music_play(track_id, is_overlay, is_jingle)) {
+                    g_ext_music_active = 1;
+                } else {
+                    audio_ext_music_stop();
+                    g_ext_music_active = 0;
+                    g_mus_in_overlay = 0;
+                }
             }
         }
     } else if (c->bx == 4) {
-        audio_ext_music_stop();
-        g_ext_music_active = 0;
+        g_cur_track_id = -1;
+        g_cur_track_overlay = 0;
+        g_cur_track_jingle = 0;
         g_mus_in_overlay = 0;
+        if (g_cfg->remaster_audio) {
+            audio_ext_music_stop();
+            g_ext_music_active = 0;
+        }
+    }
+}
+
+void audio_save_state(AudioSaveState *out) {
+    if (!out) return;
+    lock_audio();
+    out->opl = g_opl;
+    out->opl_index = g_opl_index;
+    out->port61 = g_port61;
+    out->pit2_reload = g_pit2_reload;
+    out->pit2_latch = g_pit2_latch;
+    out->pit2_flip = g_pit2_flip;
+    out->spk_phase = g_spk_phase;
+    out->ct_status_seg = g_ct_status_seg;
+    out->ct_status_off = g_ct_status_off;
+    out->opl_ch0_is_sfx = g_opl_ch0_is_sfx;
+    out->mus_in_overlay = g_mus_in_overlay;
+    out->cur_track_id = g_cur_track_id;
+    out->cur_track_overlay = g_cur_track_overlay;
+    out->cur_track_jingle = g_cur_track_jingle;
+    unlock_audio();
+}
+
+void audio_load_state(CpuState *c, const AudioSaveState *in) {
+    if (!in) return;
+
+    audio_ext_music_stop();
+    g_ext_music_active = 0;
+    if (g_cfg->remaster_audio && in->cur_track_id >= 0) {
+        if (audio_ext_music_play(in->cur_track_id, in->cur_track_overlay, in->cur_track_jingle)) {
+            g_ext_music_active = 1;
+        }
+    }
+
+    lock_audio();
+    g_opl = in->opl;
+    g_opl.sample_rate = AUDIO_RATE;
+    g_opl_index = in->opl_index;
+    g_port61 = in->port61;
+    g_pit2_reload = in->pit2_reload;
+    g_pit2_latch = in->pit2_latch;
+    g_pit2_flip = in->pit2_flip;
+    g_spk_phase = in->spk_phase;
+    g_ct_status_seg = in->ct_status_seg;
+    g_ct_status_off = in->ct_status_off;
+    g_opl_ch0_is_sfx = in->opl_ch0_is_sfx;
+    g_mus_in_overlay = in->mus_in_overlay;
+    g_cur_track_id = in->cur_track_id;
+    g_cur_track_overlay = in->cur_track_overlay;
+    g_cur_track_jingle = in->cur_track_jingle;
+    for (int i = 0; i < SFX_MAX_VOICES; i++) {
+        g_voices[i].active = 0;
+    }
+    dsp_init();
+    unlock_audio();
+
+    if (c && c->mem && g_ct_status_seg) {
+        mem_w16(c, SEG_OFF(g_ct_status_seg, g_ct_status_off), 0);
     }
 }
 

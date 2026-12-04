@@ -1,6 +1,7 @@
 /* Auto-generated static recompilation of ZX.BUM (chunk 02) */
 #include "recomp.h"
 #include "../runtime/video.h"
+#include "../runtime/savestate.h"
 
 uint16_t zx_chunk_02(CpuState *c, uint16_t ip) {
     switch (ip) {
@@ -372,10 +373,10 @@ L_235a:
     { uint16_t _res = alu_xor16(c, c->ax, c->ax); c->ax = (uint16_t)(_res); }
     alu_cmp8(c, mem_r8(c, SEG_OFF(c->cs, (uint16_t)(0x198))), c->al);
     alu_cmp8(c, mem_r8(c, SEG_OFF(c->cs, (uint16_t)(0x1a3))), c->al);
-    if ((c->zf)) { { if (!c->in_irq && (++c->loop_ticks & 0x3FFU) == 0) { video_pump(c); if (!c->running) return 0; } goto L_235a; } }
+    if ((c->zf)) { { if (!c->in_irq && (++c->loop_ticks & 0x3FFU) == 0) { video_pump(c); if (!c->running) return 0; if (savestate_has_pending()) return 0x235a; } goto L_235a; } }
 L_2368:
     alu_cmp8(c, mem_r8(c, SEG_OFF(c->cs, (uint16_t)(0x1a3))), c->al);
-    if ((!c->zf)) { { if (!c->in_irq && (++c->loop_ticks & 0x3FFU) == 0) { video_pump(c); if (!c->running) return 0; } goto L_2368; } }
+    if ((!c->zf)) { { if (!c->in_irq && (++c->loop_ticks & 0x3FFU) == 0) { video_pump(c); if (!c->running) return 0; if (savestate_has_pending()) return 0x2368; } goto L_2368; } }
     push16(c, 0x2372); return 0x19f0;
 L_2372:
     push16(c, 0x2375); return 0xa01c;

@@ -6,6 +6,8 @@
 # Ignore build outputs, binaries, test captures, and Python cache
 recomp/build/
 recomp/test_frames/
+saves/
+recomp/saves/
 *.exe
 *.dll
 *.o

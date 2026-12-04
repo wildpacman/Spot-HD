@@ -16,4 +16,11 @@ int osd_is_visible(void);
 int osd_consume_dirty(void);
 const uint32_t *osd_get_pixels(int *out_w, int *out_h);
 
+uint32_t osd_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void osd_draw_rect(int x, int y, int w, int h, uint32_t col);
+void osd_draw_box(int x, int y, int w, int h, uint32_t bg, uint32_t border);
+void osd_draw_text_1x(int x, int y, const char *s, uint32_t fg, uint32_t shadow);
+void osd_draw_text_2x_color(int x, int y, const char *s, uint32_t fg, uint32_t shadow);
+void osd_mark_dirty(void);
+
 #endif

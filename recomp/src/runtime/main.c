@@ -6,6 +6,8 @@
 #include "video.h"
 #include "audio.h"
 #include "input.h"
+#include "menu.h"
+#include "savestate.h"
 #include "../recomp/recomp.h"
 
 #include <SDL.h>
@@ -93,6 +95,8 @@ static void print_usage(void) {
     printf("  --interp             Enable sub-frame motion interpolation (default)\n");
     printf("  --widescreen [mode]  Native widescreen gameplay: off, 16:9 (default), 21:9, auto\n");
     printf("  --no-widescreen      Disable native widescreen (4:3)\n");
+    printf("  --skip-intro         Skip startup intro logos and boot straight to menu\n");
+    printf("  --no-rumble          Disable gamepad vibration feedback\n");
     printf("  --show-fps           Show top-right FPS & video mode HUD\n");
     printf("  --mute               Disable audio output\n");
     printf("  --master-vol <0-100> Set master audio volume\n");
@@ -102,16 +106,21 @@ static void print_usage(void) {
     printf("  --smoke-test <N>     Run N frames headless with scripted input and exit\n");
     printf("  --verify-scene       Verify pixel parity of scene renderer during smoke test\n");
     printf("  --verify-widescreen  Verify native widescreen & auto-4:3 switching during smoke test\n");
+    printf("  --verify-savestate   Verify save/load RAM & register round-trip during smoke test\n");
     printf("  --dump-bmp <prefix>  Save key BMP frames during smoke test\n");
     printf("  --test-shaders       Verify OpenGL 3.3 context & all GLSL shaders and exit\n");
     printf("  --test-audio         Verify YM3812, 8-voice SFX & WAV remaster pipeline and exit\n");
+    printf("  --test-qol           Verify INI config, key remapping, save states & menu and exit\n");
     printf("\nExternal Audio Overrides (optional):\n");
     printf("  remaster/music/track_NN.wav   Replace OPL2 music track NN (00..23)\n");
     printf("  remaster/sfx/<name>.wav       Replace CT-VOICE SFX (e.g. jump.wav, spotyeah.wav)\n");
     printf("\nHotkeys:\n");
+    printf("  F1 / Gamepad Start   Open/close in-game Settings Menu\n");
     printf("  F2                   Cycle video filter (Nearest / Sharp Bilinear / xBRZ HD / CRT)\n");
     printf("  F3                   Cycle aspect ratio (4:3 Crop / 4:3 Full / 1:1 Crop / Stretch)\n");
     printf("  F4                   Toggle integer scaling\n");
+    printf("  F5 / Shift+F5        Quick Save to active slot / Cycle save slot (1..5)\n");
+    printf("  F9                   Quick Load from active slot\n");
     printf("  \\ / Alt+W            Cycle widescreen mode (Off 4:3 / 16:9 / 21:9 / Auto Wide)\n");
     printf("  [ / ]                Toggle interpolation / Cycle display FPS limit (Auto/60/120/144/240)\n");
     printf("  F6                   Cycle audio mode (Remaster Stereo / Remaster Mono / Classic AdLib)\n");
@@ -123,6 +132,90 @@ static void print_usage(void) {
     printf("  F12                  Save screenshot BMP to screenshots/\n");
 }
 
+static int qol_selftest(void) {
+    /* 1. Config INI round-trip for Stage 6 fields */
+    RemasterConfig a, b;
+    config_set_defaults(&a);
+    a.skip_intro = 1;
+    a.save_slot = 4;
+    a.rumble = 0;
+    a.key_bind[ACTION_JUMP] = SDL_SCANCODE_W;
+    a.key_bind[ACTION_FIRE] = SDL_SCANCODE_J;
+    a.pad_bind[PAD_ACTION_JUMP] = SDL_CONTROLLER_BUTTON_Y;
+
+    const char *tmp_ini = "_selftest_qol.ini";
+    if (!config_save(&a, tmp_ini)) {
+        fprintf(stderr, "QOL_SELFTEST_FAIL: config_save\n");
+        return 1;
+    }
+    config_set_defaults(&b);
+    if (!config_load(&b, tmp_ini)) {
+        remove(tmp_ini);
+        fprintf(stderr, "QOL_SELFTEST_FAIL: config_load\n");
+        return 1;
+    }
+    remove(tmp_ini);
+    if (b.skip_intro != 1 || b.save_slot != 4 || b.rumble != 0 ||
+        b.key_bind[ACTION_JUMP] != SDL_SCANCODE_W ||
+        b.key_bind[ACTION_FIRE] != SDL_SCANCODE_J ||
+        b.pad_bind[PAD_ACTION_JUMP] != SDL_CONTROLLER_BUTTON_Y) {
+        fprintf(stderr, "QOL_SELFTEST_FAIL: config round-trip mismatch\n");
+        return 1;
+    }
+
+    /* 2. Key remapping + rumble count test */
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.mem = (uint8_t *)calloc(1, MEM_SIZE);
+    if (!cpu.mem) return 1;
+
+    a.rumble = 1;
+    input_init(&a, 1);
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_KEYDOWN;
+    ev.key.keysym.scancode = SDL_SCANCODE_W;
+    input_handle_sdl_event(&cpu, &ev);
+    /* ACTION_JUMP injects both 0x38 (Alt) and 0x39 (Space) */
+    if (mem_r8(&cpu, SEG_OFF(ZX_SEG, 0x018AU + 0x38U)) != 0x80U ||
+        mem_r8(&cpu, SEG_OFF(ZX_SEG, 0x018AU + 0x39U)) != 0x80U) {
+        fprintf(stderr, "QOL_SELFTEST_FAIL: remapped key inject down failed\n");
+        input_shutdown(); free(cpu.mem);
+        return 1;
+    }
+    ev.type = SDL_KEYUP;
+    input_handle_sdl_event(&cpu, &ev);
+    if (mem_r8(&cpu, SEG_OFF(ZX_SEG, 0x018AU + 0x38U)) != 0x00U ||
+        mem_r8(&cpu, SEG_OFF(ZX_SEG, 0x018AU + 0x39U)) != 0x00U) {
+        fprintf(stderr, "QOL_SELFTEST_FAIL: remapped key inject up failed\n");
+        input_shutdown(); free(cpu.mem);
+        return 1;
+    }
+    input_rumble_sfx("xplosion");
+    if (input_get_rumble_count() != 1ULL) {
+        fprintf(stderr, "QOL_SELFTEST_FAIL: rumble trigger failed\n");
+        input_shutdown(); free(cpu.mem);
+        return 1;
+    }
+    input_shutdown();
+    free(cpu.mem);
+
+    /* 3. SaveState + CRC32 self-test */
+    if (savestate_selftest() != 0) {
+        fprintf(stderr, "QOL_SELFTEST_FAIL: savestate_selftest\n");
+        return 1;
+    }
+
+    /* 4. In-game Menu self-test */
+    if (menu_selftest() != 0) {
+        fprintf(stderr, "QOL_SELFTEST_FAIL: menu_selftest\n");
+        return 1;
+    }
+
+    printf("QOL_SELFTEST_OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *data_dir = NULL;
     const char *config_path = "coolspot.ini";
@@ -130,9 +223,10 @@ int main(int argc, char **argv) {
     int smoke_frames = 0;
     int verify_scene = 0;
     int verify_widescreen = 0;
+    int verify_savestate = 0;
     const char *dump_prefix = NULL;
 
-    /* Pre-scan for --help, --test-shaders, and --config */
+    /* Pre-scan for --help, --test-shaders, --test-audio, --test-qol, and --config */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage();
@@ -143,6 +237,10 @@ int main(int argc, char **argv) {
             return rc;
         } else if (strcmp(argv[i], "--test-audio") == 0) {
             int rc = audio_selftest();
+            SDL_Quit();
+            return rc;
+        } else if (strcmp(argv[i], "--test-qol") == 0) {
+            int rc = qol_selftest();
             SDL_Quit();
             return rc;
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -207,6 +305,10 @@ int main(int argc, char **argv) {
             cfg.widescreen = w;
         } else if (strcmp(argv[i], "--no-widescreen") == 0) {
             cfg.widescreen = WIDESCREEN_OFF;
+        } else if (strcmp(argv[i], "--skip-intro") == 0) {
+            cfg.skip_intro = 1;
+        } else if (strcmp(argv[i], "--no-rumble") == 0) {
+            cfg.rumble = 0;
         } else if (strcmp(argv[i], "--show-fps") == 0) {
             cfg.show_fps = 1;
         } else if (strcmp(argv[i], "--mute") == 0) {
@@ -243,6 +345,8 @@ int main(int argc, char **argv) {
             verify_scene = 1;
         } else if (strcmp(argv[i], "--verify-widescreen") == 0) {
             verify_widescreen = 1;
+        } else if (strcmp(argv[i], "--verify-savestate") == 0) {
+            verify_savestate = 1;
         } else if (strcmp(argv[i], "--dump-bmp") == 0 && i + 1 < argc) {
             dump_prefix = argv[++i];
         }
@@ -304,9 +408,11 @@ int main(int argc, char **argv) {
 
     dos_init(data_dir);
     scene_init(verify_scene, verify_widescreen);
+    savestate_init(verify_savestate);
     video_init(&cfg, smoke_frames, dump_prefix);
+    menu_init(&cfg, config_path);
     audio_init(&cfg, data_dir, smoke_frames > 0);
-    input_init(smoke_frames > 0);
+    input_init(&cfg, smoke_frames > 0);
 
     zx_run(&cpu, 0x0100);
 
@@ -328,6 +434,13 @@ int main(int argc, char **argv) {
             if (!scene_verify_widescreen_ok()) {
                 verify_failed = 1;
             }
+        }
+        if (verify_savestate) {
+            savestate_print_verify_report();
+            if (!savestate_verify_ok()) {
+                verify_failed = 1;
+            }
+            savestate_cleanup_smoke();
         }
     } else {
         if (cfg.dirty || !had_config_file) {

@@ -11,6 +11,8 @@ set(RUNTIME_SOURCES
     src/runtime/main.c
     src/runtime/config.c
     src/runtime/osd.c
+    src/runtime/menu.c
+    src/runtime/savestate.c
     src/runtime/gl_renderer.c
     src/runtime/dos_bios.c
     src/runtime/opl2.c

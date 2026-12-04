@@ -1,6 +1,7 @@
 /* Auto-generated static recompilation of ZX.BUM (chunk 14) */
 #include "recomp.h"
 #include "../runtime/video.h"
+#include "../runtime/savestate.h"
 
 uint16_t zx_chunk_14(CpuState *c, uint16_t ip) {
     switch (ip) {
@@ -587,7 +588,7 @@ L_ee8a:
     { uint16_t _res = alu_sub16(c, c->ax, c->bx); c->ax = (uint16_t)(_res); }
     if ((c->sf)) { goto L_ee9b; }
     alu_cmp16(c, c->ax, c->cx);
-    if ((c->sf != c->of)) { { if (!c->in_irq && (++c->loop_ticks & 0x3FFU) == 0) { video_pump(c); if (!c->running) return 0; } goto L_ee8a; } }
+    if ((c->sf != c->of)) { { if (!c->in_irq && (++c->loop_ticks & 0x3FFU) == 0) { video_pump(c); if (!c->running) return 0; if (savestate_has_pending()) return 0xee8a; } goto L_ee8a; } }
 L_ee9b:
     c->ax = (uint16_t)(mem_r16(c, SEG_OFF(c->cs, (uint16_t)(0x2b6))));
     mem_w16(c, SEG_OFF(c->cs, (uint16_t)(0x2b8)), c->ax);
