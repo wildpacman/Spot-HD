@@ -64,7 +64,12 @@ Because the engine has direct introspection into guest memory, tilemaps, paralla
 
 1. Download the latest `SpotHD-v*.zip` from the [Releases](../../releases) page.
 2. Extract `coolspot.exe` and `SDL2.dll` into your original 1994 DOS *Cool Spot* directory (the folder containing `ZX.BUM`, `MUS.BUM`, `L1A_MAP.PAC`, `*.XED`, etc.) — **or** extract anywhere and launch with `--data "C:\path\to\Cool Spot"`.
-3. Run `coolspot.exe`.
+   - No `SETSND.EXE` / `SET.DAT` configuration is needed: Spot HD automatically provides Sound Blaster + AdLib (OPL2) audio out of the box.
+   - Supported original DOS binary checksums for prebuilt releases:
+     - `ZX.BUM`: `66,016` bytes, SHA-256 `ef502f63041f551c1e98fecfbc656d2f5e3dbd1d4de2ef8bdd2cbb22396f1c55`
+     - `MUS.BUM`: `16,225` bytes, SHA-256 `d6d106e1a6b6348b70aaeb85100a4b4f6997eb666072fccf172726737dceed01`
+     *(If your DOS copy has a different revision, you can recompile from source against your files using `recomp/tools/recomp.py`.)*
+3. Run `coolspot.exe` (launches in borderless fullscreen by default; pass `--windowed` or press `F11` / `Alt+Enter` for windowed mode).
 4. Press **`F1`** (or **`Start`** on a controller) at any time to configure widescreen, shaders, audio, save states, and controls.
 
 ---
@@ -114,8 +119,9 @@ All gameplay keyboard and gamepad actions can be rebound in-game under **`F1` �
 | `--data <dir>` | Directory containing original game files (`ZX.BUM`, `MUS.BUM`, etc.) |
 | `--config <path>` | Configuration INI path (default: `coolspot.ini`) |
 | `--mrpink` | Enable original `'mrpink'` cheat mode |
-| `--scale <1..8>` | Initial window scale factor (default: `3` → `960x720` in 4:3) |
-| `--fullscreen` | Start in fullscreen mode |
+| `--scale <1..8>` | Initial windowed scale factor (default: `3` → `960x720` in 4:3) |
+| `--fullscreen` | Start in borderless fullscreen mode (default) |
+| `--windowed` | Start in windowed mode |
 | `--filter <mode>` | Video filter: `nearest`, `sharp`, `xbrz`, `crt` |
 | `--aspect <mode>` | Aspect mode: `crop43`, `43`, `crop11`, `stretch` |
 | `--integer-scale` | Snap viewport to integer pixel multiples |
@@ -170,7 +176,7 @@ $rt = (Get-ChildItem recomp/src/runtime/*.c).FullName
 $rc = (Get-ChildItem recomp/src/recomp/*.c).FullName
 gcc -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter `
     -I"C:\msys64\mingw64\include\SDL2" -I"recomp/src/runtime" -I"recomp/src/recomp" `
-    $rt $rc -L"C:\msys64\mingw64\lib" -lmingw32 -lSDL2main -lSDL2 -lopengl32 -lm -static-libgcc `
+    $rt $rc -L"C:\msys64\mingw64\lib" -lmingw32 -lSDL2main -lSDL2 -lopengl32 -lm -static-libgcc -mwindows `
     -o recomp/build/coolspot.exe
 ```
 

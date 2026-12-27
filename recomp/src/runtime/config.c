@@ -70,7 +70,7 @@ void config_set_defaults(RemasterConfig *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
     cfg->scale = 3;
-    cfg->fullscreen = 0;
+    cfg->fullscreen = 1;
     cfg->vsync = 1;
     cfg->filter = FILTER_SHARP_BILINEAR;
     cfg->aspect = ASPECT_4_3;

@@ -16,9 +16,18 @@
 #endif
 
 #define MAX_FILES 32
+#define SET_DAT_HANDLE 0xFFFDU
 #define EMS_HANDLE_STD 1
 #define EMS_MAX_PAGES 64
 #define EMS_PAGE_SIZE 16384
+
+/* Virtual Sound Blaster SET.DAT (mode 3 = OPL2 music + SB CT-VOICE SFX, port 0x220, IRQ 7)
+ * Ensures music and digital SFX always work even if the original DOS folder lacks SET.DAT
+ * or was configured for No Sound / PC Speaker via SETSND.EXE. */
+static const uint8_t g_virtual_set_dat[12] = {
+    0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x20, 0x02, 0x03, 0x00, 0x07, 0x00
+};
+static size_t g_virtual_set_dat_pos = 0;
 
 static char g_data_dir[1024] = ".";
 static FILE *g_files[MAX_FILES];
@@ -41,6 +50,24 @@ static void read_dos_asciiz(CpuState *c, uint16_t seg, uint16_t off, char *out, 
         out[i++] = (char)ch;
     }
     out[i] = '\0';
+}
+
+static int is_set_dat_name(const char *dos_name) {
+    if (!dos_name) return 0;
+    const char *base = dos_name;
+    if (base[0] && base[1] == ':') base += 2;
+    const char *s1 = strrchr(base, '\\');
+    const char *s2 = strrchr(base, '/');
+    if (s1 && s1 + 1 > base) base = s1 + 1;
+    if (s2 && s2 + 1 > base) base = s2 + 1;
+
+    static const char target[] = "set.dat";
+    for (size_t i = 0; i < sizeof(target); i++) {
+        if (tolower((unsigned char)base[i]) != (unsigned char)target[i]) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int resolve_case_insensitive_path(const char *dos_name, char *out_path, size_t cap) {
@@ -98,6 +125,7 @@ void dos_init(const char *data_dir) {
     g_last_opened_xed[0] = '\0';
     memset(g_ems_page_xed, 0, sizeof(g_ems_page_xed));
     g_heap_top = HEAP_START_SEG;
+    g_virtual_set_dat_pos = 0;
 }
 
 void dos_shutdown(void) {
@@ -215,6 +243,12 @@ static void handle_int21(CpuState *c) {
                 c->ax = 0xFFFEU;
                 break;
             }
+            if (is_set_dat_name(name)) {
+                g_virtual_set_dat_pos = 0;
+                c->cf = 0;
+                c->ax = SET_DAT_HANDLE;
+                break;
+            }
             if (!resolve_case_insensitive_path(name, path, sizeof(path))) {
                 c->cf = 1;
                 c->ax = 2;
@@ -265,7 +299,7 @@ static void handle_int21(CpuState *c) {
 
         case 0x3E: { /* Close file */
             uint16_t h = c->bx;
-            if (h == 0xFFFEU) {
+            if (h == 0xFFFEU || h == SET_DAT_HANDLE) {
                 c->cf = 0;
                 break;
             }
@@ -282,7 +316,21 @@ static void handle_int21(CpuState *c) {
 
         case 0x3F: { /* Read file */
             uint16_t h = c->bx;
-            if (h >= 5 && h < MAX_FILES && g_files[h]) {
+            if (h == SET_DAT_HANDLE) {
+                uint32_t addr = SEG_OFF(c->ds, c->dx);
+                uint32_t cnt = c->cx;
+                if (addr + cnt > MEM_SIZE) cnt = MEM_SIZE - addr;
+                size_t rem = (g_virtual_set_dat_pos < sizeof(g_virtual_set_dat))
+                                 ? (sizeof(g_virtual_set_dat) - g_virtual_set_dat_pos)
+                                 : 0;
+                size_t n = ((size_t)cnt < rem) ? (size_t)cnt : rem;
+                if (n > 0) {
+                    memcpy(&c->mem[addr], g_virtual_set_dat + g_virtual_set_dat_pos, n);
+                    g_virtual_set_dat_pos += n;
+                }
+                c->cf = 0;
+                c->ax = (uint16_t)n;
+            } else if (h >= 5 && h < MAX_FILES && g_files[h]) {
                 uint32_t addr = SEG_OFF(c->ds, c->dx);
                 uint32_t cnt = c->cx;
                 if (addr + cnt > MEM_SIZE) cnt = MEM_SIZE - addr;
@@ -562,6 +610,7 @@ int dos_load_state(CpuState *c, const DosSaveState *in_meta, const uint8_t *in_e
     }
 
     g_heap_top = in_meta->heap_top;
+    g_virtual_set_dat_pos = 0;
     g_ems_allocated = in_meta->ems_allocated;
     if (g_ems_allocated > EMS_MAX_PAGES) g_ems_allocated = EMS_MAX_PAGES;
     for (int i = 0; i < 4; i++) {

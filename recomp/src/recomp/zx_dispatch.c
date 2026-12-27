@@ -3181,7 +3181,7 @@ void zx_invoke_irq0(CpuState *c) {
         ip = next_ip;
     }
     c->cs = saved_cs;
-    c->running = saved_running;
+    c->running = c->fault_ip ? 0 : saved_running;
     c->in_irq = 0;
 }
 

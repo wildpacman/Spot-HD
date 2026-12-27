@@ -5,6 +5,7 @@ Reads ZX.BUM and MUS.BUM from the game directory and emits portable C99
 chunk functions into recomp/src/recomp/.
 """
 
+import hashlib
 import os
 import struct
 import sys
@@ -659,7 +660,8 @@ def generate_module(name, insns, targets, max_chunk_insns=900):
     return chunks
 
 
-def write_dispatch(zx_chunks, zx_insns, zx_targets, mus_chunks, mus_insns, mus_targets):
+def write_dispatch(zx_chunks, zx_insns, zx_targets, mus_chunks, mus_insns, mus_targets,
+                   zx_file_info=None, mus_file_info=None):
     h_path = os.path.join(OUT_DIR, "recomp.h")
     c_path = os.path.join(OUT_DIR, "zx_dispatch.c")
 
@@ -671,6 +673,14 @@ def write_dispatch(zx_chunks, zx_insns, zx_targets, mus_chunks, mus_insns, mus_t
         '#include "../runtime/dos_bios.h"',
         "",
     ]
+    if zx_file_info is not None:
+        h_lines.append(f"#define ZX_EXPECTED_SIZE {zx_file_info[0]}U")
+        h_lines.append(f'#define ZX_EXPECTED_SHA256 "{zx_file_info[1]}"')
+    if mus_file_info is not None:
+        h_lines.append(f"#define MUS_EXPECTED_SIZE {mus_file_info[0]}U")
+        h_lines.append(f'#define MUS_EXPECTED_SHA256 "{mus_file_info[1]}"')
+    if zx_file_info is not None or mus_file_info is not None:
+        h_lines.append("")
     for idx in range(len(zx_chunks)):
         h_lines.append(f"uint16_t zx_chunk_{idx:02d}(CpuState *c, uint16_t ip);")
     h_lines.append("uint16_t mus_chunk(CpuState *c, uint16_t ip);")
@@ -751,7 +761,7 @@ def write_dispatch(zx_chunks, zx_insns, zx_targets, mus_chunks, mus_insns, mus_t
         "        ip = next_ip;",
         "    }",
         "    c->cs = saved_cs;",
-        "    c->running = saved_running;",
+        "    c->running = c->fault_ip ? 0 : saved_running;",
         "    c->in_irq = 0;",
         "}",
         "",
@@ -784,8 +794,17 @@ def write_dispatch(zx_chunks, zx_insns, zx_targets, mus_chunks, mus_insns, mus_t
 
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
-    zx_img = load_mz_image(os.path.join(GAME_DIR, "ZX.BUM"))
-    mus_img = load_mz_image(os.path.join(GAME_DIR, "MUS.BUM"))
+    zx_path = os.path.join(GAME_DIR, "ZX.BUM")
+    mus_path = os.path.join(GAME_DIR, "MUS.BUM")
+    with open(zx_path, "rb") as f:
+        zx_raw = f.read()
+    with open(mus_path, "rb") as f:
+        mus_raw = f.read()
+    zx_file_info = (len(zx_raw), hashlib.sha256(zx_raw).hexdigest())
+    mus_file_info = (len(mus_raw), hashlib.sha256(mus_raw).hexdigest())
+
+    zx_img = load_mz_image(zx_path)
+    mus_img = load_mz_image(mus_path)
 
     print("Discovering ZX.BUM...")
     zx_insns, zx_targets = discover_zx(zx_img)
@@ -800,7 +819,8 @@ def main():
     print("Generating MUS C chunk...")
     mus_chunks = generate_module("mus", mus_insns, mus_targets, max_chunk_insns=5000)
 
-    write_dispatch(zx_chunks, zx_insns, zx_targets, mus_chunks, mus_insns, mus_targets)
+    write_dispatch(zx_chunks, zx_insns, zx_targets, mus_chunks, mus_insns, mus_targets,
+                   zx_file_info=zx_file_info, mus_file_info=mus_file_info)
     print("Done.")
 
 

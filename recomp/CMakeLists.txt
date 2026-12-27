@@ -23,7 +23,11 @@ set(RUNTIME_SOURCES
     src/runtime/input.c
 )
 
-add_executable(coolspot ${RUNTIME_SOURCES} ${RECOMP_SOURCES})
+if(WIN32 OR MINGW)
+    add_executable(coolspot WIN32 ${RUNTIME_SOURCES} ${RECOMP_SOURCES})
+else()
+    add_executable(coolspot ${RUNTIME_SOURCES} ${RECOMP_SOURCES})
+endif()
 target_include_directories(coolspot PRIVATE ${SDL2_INCLUDE_DIRS} src/runtime src/recomp)
 if(WIN32 OR MINGW)
     target_link_libraries(coolspot PRIVATE ${SDL2_LIBRARIES} opengl32 m)
@@ -33,5 +37,5 @@ else()
 endif()
 
 if(MINGW)
-    target_link_options(coolspot PRIVATE -static-libgcc)
+    target_link_options(coolspot PRIVATE -static-libgcc -mwindows)
 endif()

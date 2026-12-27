@@ -1048,6 +1048,9 @@ void video_init(RemasterConfig *cfg, int smoke_frames, const char *dump_prefix) 
                                  w, h, base_flags | SDL_WINDOW_OPENGL);
         if (g_win && gl_renderer_init(g_win, g_cfg->vsync)) {
             g_use_gl = 1;
+            int dw = w, dh = h;
+            SDL_GL_GetDrawableSize(g_win, &dw, &dh);
+            scene_set_widescreen_width(compute_target_widescreen_width(dw, dh));
             apply_display_pacing();
             return;
         }
@@ -1077,6 +1080,9 @@ void video_init(RemasterConfig *cfg, int smoke_frames, const char *dump_prefix) 
         if (g_osd_tex) {
             SDL_SetTextureBlendMode(g_osd_tex, SDL_BLENDMODE_BLEND);
         }
+        int dw = w, dh = h;
+        SDL_GetRendererOutputSize(g_ren, &dw, &dh);
+        scene_set_widescreen_width(compute_target_widescreen_width(dw, dh));
     }
     apply_display_pacing();
 }

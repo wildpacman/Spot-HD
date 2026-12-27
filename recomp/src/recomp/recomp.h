@@ -4,6 +4,11 @@
 #include "../runtime/cpu.h"
 #include "../runtime/dos_bios.h"
 
+#define ZX_EXPECTED_SIZE 66016U
+#define ZX_EXPECTED_SHA256 "ef502f63041f551c1e98fecfbc656d2f5e3dbd1d4de2ef8bdd2cbb22396f1c55"
+#define MUS_EXPECTED_SIZE 16225U
+#define MUS_EXPECTED_SHA256 "d6d106e1a6b6348b70aaeb85100a4b4f6997eb666072fccf172726737dceed01"
+
 uint16_t zx_chunk_00(CpuState *c, uint16_t ip);
 uint16_t zx_chunk_01(CpuState *c, uint16_t ip);
 uint16_t zx_chunk_02(CpuState *c, uint16_t ip);
